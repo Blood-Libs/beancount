@@ -1,0 +1,230 @@
+/// Core byte-span primitives, error diagnostics, and zero-allocation string helpers
+/// for the `beancount` v2/v3 plain-text accounting parser and ledger engine.
+namespace beancount
+
+/// Default anti-DoS recursion depth limit for nested arithmetic expressions.
+pub const DEFAULT_MAX_EXPR_DEPTH: u64 = 64u64
+
+/// Half-open byte span `[start, end)` within a borrowed input slice `[u8]`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Empty span at offset 0.
+pub const Span.EMPTY: Span = Span { start: 0u64, end: 0u64 }
+
+/// Construct a byte span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Length in bytes of this span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff this span has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the underlying bytes of this span from `data` without allocating.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b < a { data[a..a] } else { data[a..b] }
+}
+
+/// Copy-friendly parser, lexer, expression, and streaming error diagnostics.
+@derive(Copy, Eq, Show)
+pub enum BeancountError {
+    InvalidUtf8 { offset: u64 },
+    InvalidDate { offset: u64, line: u64 },
+    InvalidDecimal { offset: u64, line: u64 },
+    DivisionByZero { offset: u64, line: u64 },
+    DecimalOverflow { offset: u64, line: u64 },
+    InvalidAccount { offset: u64, line: u64 },
+    InvalidCurrency { offset: u64, line: u64 },
+    UnterminatedString { offset: u64, line: u64 },
+    InvalidEscape { offset: u64, line: u64 },
+    InvalidSyntax { offset: u64, line: u64 },
+    InvalidDirective { offset: u64, line: u64 },
+    InvalidCost { offset: u64, line: u64 },
+    InvalidPrice { offset: u64, line: u64 },
+    InvalidMetadata { offset: u64, line: u64 },
+    NestingTooDeep { offset: u64, line: u64, limit: u64 },
+    BufferTooSmall { needed: u64, capacity: u64 },
+}
+
+/// Return the 1-based line number associated with a `BeancountError` (0 if byte-only).
+pub fn BeancountError.line(e: BeancountError) -> u64 {
+    match e {
+        .InvalidUtf8 { .. } => 0u64,
+        .InvalidDate { line, .. } => line,
+        .InvalidDecimal { line, .. } => line,
+        .DivisionByZero { line, .. } => line,
+        .DecimalOverflow { line, .. } => line,
+        .InvalidAccount { line, .. } => line,
+        .InvalidCurrency { line, .. } => line,
+        .UnterminatedString { line, .. } => line,
+        .InvalidEscape { line, .. } => line,
+        .InvalidSyntax { line, .. } => line,
+        .InvalidDirective { line, .. } => line,
+        .InvalidCost { line, .. } => line,
+        .InvalidPrice { line, .. } => line,
+        .InvalidMetadata { line, .. } => line,
+        .NestingTooDeep { line, .. } => line,
+        .BufferTooSmall { .. } => 0u64,
+    }
+}
+
+/// Return true if a raw quoted-string span contains any backslash escape (`\`).
+@inline
+pub fn span_needs_unescape(data: [u8], sp: Span) -> bool {
+    let raw: [u8] = sp.slice(data)
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 92u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-allocation unescape of a Beancount quoted string inner span (`sp` excludes outer `"`).
+/// Handles `\"`, `\\`, `\n`, `\r`, `\t`; unknown escapes preserve the escaped byte (Beancount compat).
+/// Writes decoded bytes into `out` and returns the written length.
+pub fn unescape_string_into(data: [u8], sp: Span, mut out: [u8]) -> u64 fails { BeancountError } {
+    let raw: [u8] = sp.slice(data)
+    let n: u64 = raw.len()
+    let cap: u64 = out.len()
+    let i: u64 = 0u64
+    let w: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = raw[i + 1u64]
+            let decoded: u8 = match nxt {
+                34u8 => 34u8,
+                92u8 => 92u8,
+                110u8 => 10u8,
+                114u8 => 13u8,
+                116u8 => 9u8,
+                _ => nxt,
+            }
+            if w >= cap {
+                fail BeancountError.BufferTooSmall { needed: w + 1u64, capacity: cap }
+            }
+            out[w] = decoded
+            w += 1u64
+            i += 2u64
+        } else {
+            if w >= cap {
+                fail BeancountError.BufferTooSmall { needed: w + 1u64, capacity: cap }
+            }
+            out[w] = b
+            w += 1u64
+            i += 1u64
+        }
+    }
+    w
+}
+
+/// Allocate and unescape a Beancount quoted string inner span into an owned `str`.
+pub fn unescape_string(data: [u8], sp: Span) -> str fails { BeancountError } {
+    let raw: [u8] = sp.slice(data)
+    if !span_needs_unescape(data, sp) {
+        return std.text.from_utf8_slice(raw) catch {
+            std.Malformed { at } => fail BeancountError.InvalidUtf8 { offset: sp.start + at },
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = raw[i + 1u64]
+            let decoded: u8 = match nxt {
+                34u8 => 34u8,
+                92u8 => 92u8,
+                110u8 => 10u8,
+                114u8 => 13u8,
+                116u8 => 9u8,
+                _ => nxt,
+            }
+            buf.push_byte(decoded)
+            i += 2u64
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    buf.to_str() catch {
+        std.Malformed { at } => fail BeancountError.InvalidUtf8 { offset: sp.start + at },
+    }
+}
+
+/// Convert a validated UTF-8 byte span into an owned `str`.
+pub fn span_to_str(data: [u8], sp: Span) -> str fails { BeancountError } {
+    let raw: [u8] = sp.slice(data)
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => fail BeancountError.InvalidUtf8 { offset: sp.start + at },
+    }
+}
+
+/// Bytewise equality helper on two `[u8]` slices (zero-allocation).
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// ASCII horizontal whitespace check (`' '` or `'\t'`).
+@inline(always)
+priv fn is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// ASCII digit check (`'0'..='9'`).
+@inline(always)
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// ASCII uppercase letter check (`'A'..='Z'`).
+@inline(always)
+priv fn is_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+/// ASCII lowercase letter check (`'a'..='z'`).
+@inline(always)
+priv fn is_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+/// ASCII alphanumeric check.
+@inline(always)
+priv fn is_alnum(b: u8) -> bool {
+    is_upper(b) || is_lower(b) || is_digit(b)
+}

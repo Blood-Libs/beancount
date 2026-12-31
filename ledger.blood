@@ -1,0 +1,475 @@
+/// Double-entry accounting balance verification and ledger computation engine:
+/// - Exact posting weight computation (units, unit cost `{...}`, total cost `{{...}}`,
+///   unit price `@`, total price `@@`),
+/// - Automatic single-posting elision inference (including multi-currency residuals),
+/// - Configurable per-currency balance tolerance verification,
+/// - Chronological directive ordering (`Open` -> `Balance` -> `Pad` -> `Transaction` -> `Close`),
+/// - `Pad` adjustment resolution and `Balance` assertion verification,
+/// - Accumulated per-(account, currency) balance ledger (`compute_balances`).
+namespace beancount
+
+/// Pure keyed SipHash key for `std.SecureMap` (HashDoS-safe, `caps: []`).
+priv fn default_ledger_sip_key() -> std.crypto.SipKey {
+    let raw: [u8; 16] = [
+        0x62u8, 0x65u8, 0x61u8, 0x6eu8, 0x63u8, 0x6fu8, 0x75u8, 0x6eu8,
+        0x74u8, 0x5fu8, 0x6cu8, 0x65u8, 0x64u8, 0x67u8, 0x65u8, 0x72u8,
+    ]
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+/// Accounting / double-entry verification error diagnostics.
+@derive(Eq, Show)
+pub enum LedgerError {
+    /// Two or more postings in the same transaction omitted their amount.
+    MultipleElidedPostings { line: u64 },
+    /// Sum of posting weights in a transaction does not equal zero within tolerance.
+    UnbalancedTransaction { line: u64, currency: str, residual: Decimal },
+    /// A `balance` assertion did not match the accumulated account balance within tolerance.
+    BalanceAssertionFailed {
+        line: u64,
+        account: str,
+        currency: str,
+        expected: Decimal,
+        actual: Decimal,
+        tolerance: Decimal,
+    },
+    /// Arithmetic overflow or division error during weight/balance accumulation.
+    ArithmeticError { line: u64 },
+    /// Account used before its `open` directive (when `check_open_close` is enabled).
+    AccountNotOpen { line: u64, account: str },
+    /// Account used after its `close` directive (when `check_open_close` is enabled).
+    AccountClosed { line: u64, account: str },
+}
+
+/// Options controlling double-entry verification and balance assertions.
+@derive(Copy, Eq, Show)
+pub struct BalanceOptions {
+    /// Default absolute tolerance when balancing transactions and `balance` directives
+    /// without an explicit `~ tol` (default `0.005`, standard Beancount tolerance).
+    pub default_tolerance: Decimal,
+    /// When `true`, enforce that accounts are opened before posting and not posted after closing.
+    pub check_open_close: bool,
+    /// When `true`, automatically insert padding adjustments for active `pad` directives
+    /// immediately before the next `balance` assertion on the padded account.
+    pub apply_pads: bool,
+}
+
+/// Default Beancount balance options (`tolerance = 0.005`, `apply_pads = true`, `check_open_close = false`).
+pub fn BalanceOptions.default() -> BalanceOptions {
+    let tol: Decimal = Decimal.from_i64_scale(5i64, 3u8) ?? Decimal.ZERO
+    BalanceOptions {
+        default_tolerance: tol,
+        check_open_close: false,
+        apply_pads: true,
+    }
+}
+
+/// Strict Beancount balance options (`tolerance = 0`, `check_open_close = true`, `apply_pads = true`).
+pub fn BalanceOptions.strict() -> BalanceOptions {
+    BalanceOptions {
+        default_tolerance: Decimal.ZERO,
+        check_open_close: true,
+        apply_pads: true,
+    }
+}
+
+/// A single accumulated `(account, currency, balance)` ledger row.
+@derive(Eq, Show)
+pub struct AccountBalance {
+    pub account: str,
+    pub currency: str,
+    pub balance: Decimal,
+}
+
+/// A single posting's resolved unit change (`account`, `amount`), after elision inference.
+@derive(Eq, Show)
+pub struct ResolvedLeg {
+    pub account: str,
+    pub amount: Amount,
+}
+
+/// Result of running double-entry balance accumulation over a `BeancountFile`.
+pub struct LedgerState {
+    priv balances: std.SecureMap<str, Decimal>,
+    priv open_accounts: std.SecureMap<str, Date>,
+    priv closed_accounts: std.SecureMap<str, Date>,
+    pub transactions_verified: u64,
+    pub balances_verified: u64,
+    pub pads_applied: u64,
+}
+
+/// Build the composite map key `"<account>\x1f<currency>"` (ASCII unit separator avoids collisions).
+priv fn balance_map_key(account: str, currency: str) -> str {
+    let s: str = account.clone()
+    s.push_byte(31u8)
+    s.push(currency)
+    s
+}
+
+/// Split a composite key `"<account>\x1f<currency>"` back into `(account, currency)`.
+priv fn split_balance_key(key: str) -> (str, str) {
+    let b: [u8] = key
+    let n: u64 = b.len()
+    let sep: u64 = 0u64
+    while sep < n && b[sep] != 31u8 {
+        sep += 1u64
+    }
+    let acc: str = std.text.from_utf8_slice(b[0u64..sep]) ?? ""
+    let cur: str = if sep + 1u64 <= n {
+        std.text.from_utf8_slice(b[(sep + 1u64)..n]) ?? ""
+    } else {
+        ""
+    }
+    (acc, cur)
+}
+
+/// Look up the accumulated balance of `(account, currency)` (`Decimal.ZERO` if absent).
+pub fn LedgerState.balance_of(state: LedgerState, account: str, currency: str) -> Decimal {
+    let k: str = balance_map_key(account, currency)
+    state.balances.get(k) ?? Decimal.ZERO
+}
+
+/// Return all non-zero balances held in `account`, sorted by currency name.
+pub fn LedgerState.account_balances(state: LedgerState, account: str) -> Vec<Amount> {
+    let out: Vec<Amount> = []
+    let keys: [str] = state.balances.keys_view()
+    let i: u64 = 0u64
+    let n: u64 = keys.len()
+    while i < n {
+        let k: str = keys[i].clone()
+        let (acc, cur): (str, str) = split_balance_key(k)
+        if acc == account {
+            if state.balances.get_view(keys[i]) is .Some(val) {
+                if !val.is_zero() {
+                    out.push(Amount { value: val, currency: move cur })
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.sort_by { (a: Amount, b: Amount) -> Ordering => cmp_str_lex(a.currency, b.currency) }
+    out
+}
+
+/// Return all non-zero `(account, currency, balance)` rows across the entire ledger, sorted deterministically.
+pub fn LedgerState.all_balances(state: LedgerState) -> Vec<AccountBalance> {
+    let out: Vec<AccountBalance> = []
+    let keys: [str] = state.balances.keys_view()
+    let i: u64 = 0u64
+    let n: u64 = keys.len()
+    while i < n {
+        let k: str = keys[i].clone()
+        if state.balances.get_view(keys[i]) is .Some(val) {
+            if !val.is_zero() {
+                let (acc, cur): (str, str) = split_balance_key(k)
+                out.push(AccountBalance { account: move acc, currency: move cur, balance: val })
+            }
+        }
+        i += 1u64
+    }
+    out.sort_by { (a: AccountBalance, b: AccountBalance) -> Ordering =>
+        let c: Ordering = cmp_str_lex(a.account, b.account)
+        if c is .Equal { cmp_str_lex(a.currency, b.currency) } else { c }
+    }
+    out
+}
+
+/// Lexicographical UTF-8 byte comparison between two strings.
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let an: u64 = ab.len()
+    let bn: u64 = bb.len()
+    let m: u64 = if an < bn { an } else { bn }
+    let i: u64 = 0u64
+    while i < m {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+        i += 1u64
+    }
+    if an < bn { .Less } else if an > bn { .Greater } else { .Equal }
+}
+
+/// Compute the balancing weight of a posting with an explicit amount.
+/// Follows standard Beancount rules:
+/// 1. If `cost` has an amount: total cost `{{C}}` -> `sign(units) * |C|`, unit cost `{C}` -> `units * C`.
+/// 2. Else if `price` is present: total price `@@ P` -> `sign(units) * |P|`, unit price `@ P` -> `units * P`.
+/// 3. Else: `units` in its own currency.
+pub fn posting_weight(p: Posting, line: u64) -> Option<Amount> fails { LedgerError } {
+    let .Some(amt) = p.amount.clone() else { return .None }
+    if p.cost is .Some(cs) {
+        if cs.amount is .Some(ca) {
+            let wval: Decimal = if cs.total_cost {
+                let mag: Decimal = ca.value.abs()
+                if amt.value.is_negative() { mag.neg() } else { mag }
+            } else {
+                amt.value.mul(ca.value) catch {
+                    _ => fail LedgerError.ArithmeticError { line: line },
+                }
+            }
+            return .Some(Amount { value: wval, currency: ca.currency.clone() })
+        }
+    }
+    if p.price is .Some(pr) {
+        let wval: Decimal = match pr.kind {
+            .Unit => amt.value.mul(pr.amount.value) catch {
+                _ => fail LedgerError.ArithmeticError { line: line },
+            },
+            .Total => {
+                let mag: Decimal = pr.amount.value.abs()
+                if amt.value.is_negative() { mag.neg() } else { mag }
+            },
+        }
+        return .Some(Amount { value: wval, currency: pr.amount.currency.clone() })
+    }
+    .Some(amt)
+}
+
+/// Add `delta` into a `(currency, Decimal)` accumulator list preserving order.
+priv fn add_currency_sum(mut sums: Vec<Amount>, cur: str, delta: Decimal, line: u64) fails { LedgerError } {
+    let i: u64 = 0u64
+    let n: u64 = sums.len()
+    while i < n {
+        if sums.get_view(i) is .Some(existing) {
+            if existing.currency == cur {
+                let next_v: Decimal = existing.value.add(delta) catch {
+                    _ => fail LedgerError.ArithmeticError { line: line },
+                }
+                let _ = Vec.replace(mut sums, i, Amount { value: next_v, currency: cur.clone() }) catch {
+                    std.NotFound { .. } => Amount { value: Decimal.ZERO, currency: "" },
+                }
+                return
+            }
+        }
+        i += 1u64
+    }
+    sums.push(Amount { value: delta, currency: cur.clone() })
+}
+
+/// Verify double-entry balance of a single `Transaction` and resolve any single elided
+/// posting. Returns the resolved `(account, Amount)` legs to apply to account balances.
+pub fn resolve_transaction(
+    txn: Transaction,
+    line: u64,
+    opts: BalanceOptions,
+) -> Vec<ResolvedLeg> fails { LedgerError } {
+    let weights: Vec<Amount> = []
+    let legs: Vec<ResolvedLeg> = []
+    let elided_count: u64 = 0u64
+    let elided_account: str = ""
+
+    let i: u64 = 0u64
+    let n: u64 = txn.postings.len()
+    while i < n {
+        if txn.postings.get_view(i) is .Some(p) {
+            if p.amount is .Some(amt) {
+                legs.push(ResolvedLeg { account: p.account.clone(), amount: amt.clone() })
+                if posting_weight(p.clone(), p.line)? is .Some(w) {
+                    add_currency_sum(mut weights, w.currency, w.value, p.line)?
+                }
+            } else {
+                elided_count += 1u64
+                if elided_count > 1u64 {
+                    fail LedgerError.MultipleElidedPostings { line: line }
+                }
+                elided_account = p.account.clone()
+            }
+        }
+        i += 1u64
+    }
+
+    if elided_count == 1u64 {
+        // Infer missing leg(s) as `-sum` for every non-zero weight currency
+        let wi: u64 = 0u64
+        while wi < weights.len() {
+            if weights.get_view(wi) is .Some(w) {
+                if !w.value.is_zero() {
+                    legs.push(ResolvedLeg {
+                        account: elided_account.clone(),
+                        amount: Amount { value: w.value.neg(), currency: w.currency.clone() },
+                    })
+                }
+            }
+            wi += 1u64
+        }
+        return legs
+    }
+
+    // No elided postings: verify every currency weight sums to 0 within `default_tolerance`
+    let tol: Decimal = opts.default_tolerance.abs()
+    let wi: u64 = 0u64
+    while wi < weights.len() {
+        if weights.get_view(wi) is .Some(w) {
+            if w.value.abs().gt(tol) {
+                fail LedgerError.UnbalancedTransaction {
+                    line: line,
+                    currency: w.currency.clone(),
+                    residual: w.value,
+                }
+            }
+        }
+        wi += 1u64
+    }
+    legs
+}
+
+/// Convenience wrapper verifying a single `Transaction` under default `BalanceOptions`.
+pub fn verify_transaction(txn: Transaction, line: u64) -> Vec<ResolvedLeg> fails { LedgerError } {
+    resolve_transaction(txn, line, BalanceOptions.default())?
+}
+
+/// Chronological sort priority within the same date (official Beancount order):
+/// Open (0) -> Balance (1) -> Pad (2) -> Transaction (3) -> other (4) -> Close (5).
+priv fn directive_sort_rank(c: DirectiveContent) -> u8 {
+    match c {
+        .Open(_) => 0u8,
+        .Balance(_) => 1u8,
+        .Pad(_) => 2u8,
+        .Transaction(_) => 3u8,
+        .Close(_) => 5u8,
+        _ => 4u8,
+    }
+}
+
+@derive(Copy)
+priv struct DirOrderKey {
+    pub index: u64,
+    pub date: Date,
+    pub rank: u8,
+}
+
+priv fn add_balance(mut balances: std.SecureMap<str, Decimal>, account: str, currency: str, delta: Decimal, line: u64) fails { LedgerError } {
+    let k: str = balance_map_key(account, currency)
+    let prev: Decimal = balances.get(k) ?? Decimal.ZERO
+    let next: Decimal = prev.add(delta) catch {
+        _ => fail LedgerError.ArithmeticError { line: line },
+    }
+    balances.insert(move k, next)
+}
+
+/// Verify all transactions and balance assertions in a `BeancountFile` under default options
+/// and return the accumulated `LedgerState`.
+pub fn compute_balances(file: BeancountFile) -> LedgerState fails { LedgerError } {
+    compute_balances_with(file, BalanceOptions.default())?
+}
+
+/// Verify all transactions, pads, open/close constraints, and balance assertions in a
+/// `BeancountFile` with custom `BalanceOptions` and return the accumulated `LedgerState`.
+pub fn compute_balances_with(file: BeancountFile, opts: BalanceOptions) -> LedgerState fails { LedgerError } {
+    let key: std.crypto.SipKey = default_ledger_sip_key()
+    let balances: std.SecureMap<str, Decimal> = std.SecureMap.with_key(key)
+    let open_accounts: std.SecureMap<str, Date> = std.SecureMap.with_key(key)
+    let closed_accounts: std.SecureMap<str, Date> = std.SecureMap.with_key(key)
+    let pending_pads: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+
+    let order: Vec<DirOrderKey> = []
+    let n: u64 = file.directives.len()
+    let i: u64 = 0u64
+    while i < n {
+        if file.directives.get_view(i) is .Some(d) {
+            order.push(DirOrderKey {
+                index: i,
+                date: d.date,
+                rank: directive_sort_rank(d.content.clone()),
+            })
+        }
+        i += 1u64
+    }
+    order.sort_by { (a: DirOrderKey, b: DirOrderKey) -> Ordering =>
+        let dc: Ordering = Date.cmp(a.date, b.date)
+        if !(dc is .Equal) { return dc }
+        if a.rank < b.rank { return .Less }
+        if a.rank > b.rank { return .Greater }
+        if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    }
+
+    let txn_count: u64 = 0u64
+    let bal_count: u64 = 0u64
+    let pad_count: u64 = 0u64
+
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx: u64 = order[oi].index
+        if file.directives.get_view(idx) is .Some(d) {
+            match d.content.clone() {
+                .Open(o) => {
+                    open_accounts.insert(o.account.clone(), d.date)
+                },
+                .Close(c) => {
+                    closed_accounts.insert(c.account.clone(), d.date)
+                },
+                .Pad(p) => {
+                    if opts.apply_pads {
+                        pending_pads.insert(p.account.clone(), p.source_account.clone())
+                    }
+                },
+                .Balance(b) => {
+                    let cur_key: str = balance_map_key(b.account, b.amount.currency)
+                    let actual: Decimal = balances.get(cur_key) ?? Decimal.ZERO
+                    let diff: Decimal = b.amount.value.sub(actual) catch {
+                        _ => fail LedgerError.ArithmeticError { line: d.line },
+                    }
+                    // If a Pad is active for this account, automatically pad the difference
+                    if opts.apply_pads && !diff.is_zero() {
+                        match try pending_pads.get(b.account) {
+                            .Ok(src_copy) => {
+                                add_balance(mut balances, b.account, b.amount.currency, diff, d.line)?
+                                add_balance(mut balances, src_copy, b.amount.currency, diff.neg(), d.line)?
+                                let _ = pending_pads.remove(b.account)
+                                actual = b.amount.value
+                                diff = Decimal.ZERO
+                                pad_count += 1u64
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                    let tol: Decimal = match b.tolerance {
+                        .Some(t) => t.abs(),
+                        .None => opts.default_tolerance.abs(),
+                    }
+                    if diff.abs().gt(tol) {
+                        fail LedgerError.BalanceAssertionFailed {
+                            line: d.line,
+                            account: b.account.clone(),
+                            currency: b.amount.currency.clone(),
+                            expected: b.amount.value,
+                            actual: actual,
+                            tolerance: tol,
+                        }
+                    }
+                    bal_count += 1u64
+                },
+                .Transaction(txn) => {
+                    let legs: Vec<ResolvedLeg> = resolve_transaction(txn, d.line, opts)?
+                    let li: u64 = 0u64
+                    while li < legs.len() {
+                        if legs.get_view(li) is .Some(leg) {
+                            if opts.check_open_close {
+                                if !open_accounts.contains(leg.account) {
+                                    fail LedgerError.AccountNotOpen { line: d.line, account: leg.account.clone() }
+                                }
+                                if closed_accounts.contains(leg.account) {
+                                    fail LedgerError.AccountClosed { line: d.line, account: leg.account.clone() }
+                                }
+                            }
+                            add_balance(mut balances, leg.account, leg.amount.currency, leg.amount.value, d.line)?
+                        }
+                        li += 1u64
+                    }
+                    txn_count += 1u64
+                },
+                _ => {},
+            }
+        }
+        oi += 1u64
+    }
+
+    LedgerState {
+        balances: move balances,
+        open_accounts: move open_accounts,
+        closed_accounts: move closed_accounts,
+        transactions_verified: txn_count,
+        balances_verified: bal_count,
+        pads_applied: pad_count,
+    }
+}

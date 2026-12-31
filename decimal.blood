@@ -1,0 +1,1162 @@
+/// Exact fixed-scale base-10 decimal arithmetic (`Decimal`) and Beancount arithmetic
+/// expression evaluator (`+`, `-`, `*`, `/`, unary negation, parentheses, `,` thousands
+/// separators) with 96-bit signed mantissa (up to 28 fractional digits, matching
+/// `rust_decimal::Decimal`), zero floating-point drift, and zero heap allocations.
+namespace beancount
+
+priv const DEC_SIGN_MASK: u32 = 0x8000_0000u32
+priv const DEC_SCALE_MASK: u32 = 0x0000_00ffu32
+pub const Decimal.MAX_SCALE: u8 = 28u8
+
+/// Exact `10^0 ..= 10^19` lookup table (all fit in `u64`).
+priv const POW10_U64: [u64; 20] = [
+    1u64,
+    10u64,
+    100u64,
+    1_000u64,
+    10_000u64,
+    100_000u64,
+    1_000_000u64,
+    10_000_000u64,
+    100_000_000u64,
+    1_000_000_000u64,
+    10_000_000_000u64,
+    100_000_000_000u64,
+    1_000_000_000_000u64,
+    10_000_000_000_000u64,
+    100_000_000_000_000u64,
+    1_000_000_000_000_000u64,
+    10_000_000_000_000_000u64,
+    100_000_000_000_000_000u64,
+    1_000_000_000_000_000_000u64,
+    10_000_000_000_000_000_000u64,
+]
+
+/// Exact 16-byte fixed-scale decimal: `(-1)^neg * (hi * 2^64 + lo) * 10^(-scale)`
+/// with 96-bit unsigned magnitude (`0 <= m < 2^96`) and `0 <= scale <= 28`.
+/// Zero is always canonicalized to non-negative (`neg == false`).
+@repr(C)
+@derive(Copy)
+pub struct Decimal {
+    priv lo: u64 = 0u64,
+    priv hi: u32 = 0u32,
+    priv flags: u32 = 0u32,
+}
+
+pub const Decimal.ZERO: Decimal = Decimal { lo: 0u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.ONE: Decimal = Decimal { lo: 1u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.NEG_ONE: Decimal = Decimal { lo: 1u64, hi: 0u32, flags: 0x8000_0000u32 }
+
+@inline(always)
+priv fn dec_make(lo: u64, hi: u32, negative: bool, scale: u32) -> Decimal {
+    let sc: u32 = if scale <= 28u32 { scale } else { 28u32 }
+    let is_zero: bool = (lo | hi.to_u64()) == 0u64
+    let sbit: u32 = if negative && !is_zero { DEC_SIGN_MASK } else { 0u32 }
+    Decimal { lo: lo, hi: hi, flags: sbit | sc }
+}
+
+/// Construct a scale-0 `Decimal` from a signed 64-bit integer.
+@inline
+pub fn Decimal.from_i64(v: i64) -> Decimal {
+    let neg: bool = v < 0i64
+    dec_make(std.i64.unsigned_abs(v), 0u32, neg, 0u32)
+}
+
+/// Construct a scale-0 `Decimal` from an unsigned 64-bit integer.
+@inline
+pub fn Decimal.from_u64(v: u64) -> Decimal {
+    dec_make(v, 0u32, false, 0u32)
+}
+
+/// Construct `mantissa * 10^(-scale)` from signed `i64` and `scale <= 28`.
+pub fn Decimal.from_i64_scale(mantissa: i64, scale: u8) -> Decimal fails { BeancountError } {
+    if scale > 28u8 {
+        fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+    }
+    let neg: bool = mantissa < 0i64
+    dec_make(std.i64.unsigned_abs(mantissa), 0u32, neg, scale.to_u32())
+}
+
+/// Construct from raw 96-bit parts `(lo, hi, negative, scale)`.
+pub fn Decimal.from_parts(lo: u64, hi: u32, negative: bool, scale: u8) -> Decimal fails { BeancountError } {
+    if scale > 28u8 {
+        fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+    }
+    dec_make(lo, hi, negative, scale.to_u32())
+}
+
+/// Low 64 bits of the unsigned 96-bit mantissa.
+@inline(always)
+pub fn Decimal.mantissa_lo(x: Decimal) -> u64 { x.lo }
+
+/// High 32 bits (bits `64..96`) of the unsigned 96-bit mantissa.
+@inline(always)
+pub fn Decimal.mantissa_hi(x: Decimal) -> u32 { x.hi }
+
+/// Fractional scale (`0..=28`).
+@inline(always)
+pub fn Decimal.scale(x: Decimal) -> u8 { (x.flags & DEC_SCALE_MASK).to_u8() }
+
+/// True iff `x == 0` (at any scale).
+@inline(always)
+pub fn Decimal.is_zero(x: Decimal) -> bool { (x.lo | x.hi.to_u64()) == 0u64 }
+
+/// True iff `x < 0` (zero is never negative).
+@inline(always)
+pub fn Decimal.is_negative(x: Decimal) -> bool { (x.flags & DEC_SIGN_MASK) != 0u32 }
+
+/// True iff `x > 0`.
+@inline(always)
+pub fn Decimal.is_positive(x: Decimal) -> bool {
+    (x.flags & DEC_SIGN_MASK) == 0u32 && (x.lo | x.hi.to_u64()) != 0u64
+}
+
+/// Returns `-1i8` if negative, `0i8` if zero, `1i8` if positive.
+@inline
+pub fn Decimal.signum(x: Decimal) -> i8 {
+    if x.is_zero() { return 0i8 }
+    if x.is_negative() { -1i8 } else { 1i8 }
+}
+
+/// Exact bit-level equality (distinguishes `1.0` from `1.00`).
+@inline
+pub fn Decimal.exact_eq(a: Decimal, b: Decimal) -> bool {
+    a.lo == b.lo && a.hi == b.hi && a.flags == b.flags
+}
+
+/// Negate `x` preserving scale (`neg(0.00) == 0.00`).
+@inline(always)
+pub fn Decimal.neg(x: Decimal) -> Decimal {
+    if x.is_zero() { return x }
+    Decimal { lo: x.lo, hi: x.hi, flags: x.flags ^ DEC_SIGN_MASK }
+}
+
+/// Absolute value preserving scale.
+@inline(always)
+pub fn Decimal.abs(x: Decimal) -> Decimal {
+    Decimal { lo: x.lo, hi: x.hi, flags: x.flags & DEC_SCALE_MASK }
+}
+
+// ---------------------------------------------------------------------------
+// Internal 96-bit / 192-bit Unsigned Primitives
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn u96_cmp(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> Ordering {
+    if a_hi < b_hi { return .Less }
+    if a_hi > b_hi { return .Greater }
+    if a_lo < b_lo { return .Less }
+    if a_lo > b_lo { return .Greater }
+    .Equal
+}
+
+@inline
+@overflow(wrap)
+priv fn u96_add(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> Option<(u64, u32)> {
+    let (lo, c0): (u64, bool) = std.u64.carrying_add(a_lo, b_lo, false)
+    let hi_sum: u64 = a_hi.to_u64() + b_hi.to_u64() + (if c0 { 1u64 } else { 0u64 })
+    if hi_sum > 0xffff_ffffu64 {
+        return .None
+    }
+    .Some((lo, hi_sum.to_u32()))
+}
+
+@inline
+@overflow(wrap)
+priv fn u96_sub(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> (u64, u32) {
+    let (lo, b0): (u64, bool) = std.u64.borrowing_sub(a_lo, b_lo, false)
+    let hi_diff: u64 = a_hi.to_u64() - b_hi.to_u64() - (if b0 { 1u64 } else { 0u64 })
+    (lo, hi_diff.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn u96_mul_u64(lo: u64, hi: u32, m: u64) -> Option<(u64, u32)> {
+    let p0: std.u64.Wide = std.u64.mul_wide(lo, m)
+    let p1: std.u64.Wide = std.u64.mul_wide(hi.to_u64(), m)
+    if p1.hi != 0u64 {
+        return .None
+    }
+    let (h_sum, c): (u64, bool) = std.u64.carrying_add(p1.lo, p0.hi, false)
+    if c || h_sum > 0xffff_ffffu64 {
+        return .None
+    }
+    .Some((p0.lo, h_sum.to_u32()))
+}
+
+@inline
+priv fn u96_mul_pow10(lo: u64, hi: u32, k: u32) -> Option<(u64, u32)> {
+    if k == 0u32 {
+        return .Some((lo, hi))
+    }
+    if (lo | hi.to_u64()) == 0u64 {
+        return .Some((0u64, 0u32))
+    }
+    if k <= 19u32 {
+        return u96_mul_u64(lo, hi, POW10_U64[k.to_u64()])
+    }
+    if k > 28u32 {
+        return .None
+    }
+    let .Some((m_lo, m_hi)) = u96_mul_u64(lo, hi, POW10_U64[19u64]) else { return .None }
+    u96_mul_u64(m_lo, m_hi, POW10_U64[(k - 19u32).to_u64()])
+}
+
+/// Exact 96-by-64 division returning `(q_lo, q_hi, rem)` for `d > 0`.
+@inline
+priv fn u96_div_rem_u64(lo: u64, hi: u32, d: u64) -> (u64, u32, u64) {
+    if hi == 0u32 {
+        return (lo / d, 0u32, lo % d)
+    }
+    let hi64: u64 = hi.to_u64()
+    let q_hi: u64 = hi64 / d
+    let r_hi: u64 = hi64 % d
+    let (q_lo, rem): (u64, u64) = std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo: lo }, d) ?? (0u64, 0u64)
+    (q_lo, q_hi.to_u32(), rem)
+}
+
+/// Exact 192-bit by `u64` division returning `([q0, q1, q2], rem)` for `d > 0`.
+priv fn u192_div_rem_u64(w0: u64, w1: u64, w2: u64, d: u64) -> (u64, u64, u64, u64) {
+    let q2: u64 = w2 / d
+    let r2: u64 = w2 % d
+    let (q1, r1): (u64, u64) = std.u64.div_rem_wide(std.u64.Wide { hi: r2, lo: w1 }, d) ?? (0u64, 0u64)
+    let (q0, r0): (u64, u64) = std.u64.div_rem_wide(std.u64.Wide { hi: r1, lo: w0 }, d) ?? (0u64, 0u64)
+    (q0, q1, q2, r0)
+}
+
+/// Multiply 192-bit `(w0, w1, w2)` by `m: u64` (returns overflow flag in `.3`).
+priv fn u192_mul_u64(w0: u64, w1: u64, w2: u64, m: u64) -> (u64, u64, u64, bool) {
+    let p0: std.u64.Wide = std.u64.mul_wide(w0, m)
+    let p1: std.u64.Wide = std.u64.mul_wide(w1, m)
+    let p2: std.u64.Wide = std.u64.mul_wide(w2, m)
+    let (r1, c1): (u64, bool) = std.u64.carrying_add(p1.lo, p0.hi, false)
+    let (r2a, c2a): (u64, bool) = std.u64.carrying_add(p2.lo, p1.hi, c1)
+    let ov: bool = p2.hi != 0u64 || c2a
+    (p0.lo, r1, r2a, ov)
+}
+
+/// Multiply two 96-bit unsigned integers into an exact 192-bit result `(w0, w1, w2)`.
+@overflow(wrap)
+priv fn u96_mul_u96_to_192(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> (u64, u64, u64) {
+    let p00: std.u64.Wide = std.u64.mul_wide(a_lo, b_lo)
+    let p01: std.u64.Wide = std.u64.mul_wide(a_lo, b_hi.to_u64())
+    let p10: std.u64.Wide = std.u64.mul_wide(a_hi.to_u64(), b_lo)
+    let p11: std.u64.Wide = std.u64.mul_wide(a_hi.to_u64(), b_hi.to_u64())
+
+    let (m1a, c1a): (u64, bool) = std.u64.carrying_add(p00.hi, p01.lo, false)
+    let (m1, c1b): (u64, bool) = std.u64.carrying_add(m1a, p10.lo, false)
+    let carry1: u64 = (if c1a { 1u64 } else { 0u64 }) + (if c1b { 1u64 } else { 0u64 })
+
+    let (m2a, _): (u64, bool) = std.u64.carrying_add(p01.hi, p10.hi, false)
+    let (m2b, _): (u64, bool) = std.u64.carrying_add(m2a, p11.lo, false)
+    let (m2, _): (u64, bool) = std.u64.carrying_add(m2b, carry1, false)
+    (p00.lo, m1, m2)
+}
+
+/// Strip trailing fractional zeros (`10.00 -> 10`, `0.00 -> 0`), matching `rust_decimal::Decimal::normalize()`.
+pub fn Decimal.normalize(x: Decimal) -> Decimal {
+    if x.is_zero() {
+        return Decimal.ZERO
+    }
+    let lo: u64 = x.lo
+    let hi: u32 = x.hi
+    let sc: u32 = x.flags & DEC_SCALE_MASK
+    let neg: bool = x.is_negative()
+    while sc > 0u32 {
+        if hi == 0u32 {
+            if lo % 10u64 != 0u64 {
+                break
+            }
+            lo = lo / 10u64
+            sc -= 1u32
+        } else {
+            let (q_lo, q_hi, rem): (u64, u32, u64) = u96_div_rem_u64(lo, hi, 10u64)
+            if rem != 0u64 {
+                break
+            }
+            lo = q_lo
+            hi = q_hi
+            sc -= 1u32
+        }
+    }
+    dec_make(lo, hi, neg, sc)
+}
+
+/// Exact numerical comparison between two `Decimal`s across arbitrary scales.
+priv fn cmp_mag_unaligned(a_lo: u64, a_hi: u32, a_sc: u32, b_lo: u64, b_hi: u32, b_sc: u32) -> Ordering {
+    if a_sc == b_sc {
+        return u96_cmp(a_lo, a_hi, b_lo, b_hi)
+    }
+    if a_sc < b_sc {
+        let diff: u32 = b_sc - a_sc
+        match u96_mul_pow10(a_lo, a_hi, diff) {
+            .Some((s_lo, s_hi)) => u96_cmp(s_lo, s_hi, b_lo, b_hi),
+            .None => .Greater,
+        }
+    } else {
+        let diff: u32 = a_sc - b_sc
+        match u96_mul_pow10(b_lo, b_hi, diff) {
+            .Some((s_lo, s_hi)) => u96_cmp(a_lo, a_hi, s_lo, s_hi),
+            .None => .Less,
+        }
+    }
+}
+
+/// Compare two `Decimal` values numerically (`10.00 == 10`).
+pub fn Decimal.cmp(a: Decimal, b: Decimal) -> Ordering {
+    let az: bool = a.is_zero()
+    let bz: bool = b.is_zero()
+    if az && bz { return .Equal }
+    let an: bool = a.is_negative()
+    let bn: bool = b.is_negative()
+    if an && !bn { return .Less }
+    if !an && bn { return .Greater }
+    let mag: Ordering = cmp_mag_unaligned(
+        a.lo,
+        a.hi,
+        a.flags & DEC_SCALE_MASK,
+        b.lo,
+        b.hi,
+        b.flags & DEC_SCALE_MASK,
+    )
+    if an {
+        match mag {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal,
+        }
+    } else {
+        mag
+    }
+}
+
+impl std.Eq for Decimal {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        if a.flags == b.flags {
+            return a.lo == b.lo && a.hi == b.hi
+        }
+        a.cmp(b) is .Equal
+    }
+}
+
+impl std.Ord for Decimal {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering { Decimal.cmp(a, b) }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+@inline
+pub fn Decimal.lt(a: Decimal, b: Decimal) -> bool { a.cmp(b) is .Less }
+
+@inline
+pub fn Decimal.le(a: Decimal, b: Decimal) -> bool { !(a.cmp(b) is .Greater) }
+
+@inline
+pub fn Decimal.gt(a: Decimal, b: Decimal) -> bool { a.cmp(b) is .Greater }
+
+@inline
+pub fn Decimal.ge(a: Decimal, b: Decimal) -> bool { !(a.cmp(b) is .Less) }
+
+/// Round down a 96-bit mantissa by 1 decimal place using HalfEven (banker's rounding).
+@overflow(wrap)
+priv fn u96_div10_half_even(lo: u64, hi: u32, sticky: bool) -> (u64, u32) {
+    let (q_lo, q_hi, rem): (u64, u32, u64) = u96_div_rem_u64(lo, hi, 10u64)
+    let round_up: bool = if rem > 5u64 {
+        true
+    } else if rem == 5u64 {
+        sticky || ((q_lo & 1u64) == 1u64)
+    } else {
+        false
+    }
+    if !round_up {
+        return (q_lo, q_hi)
+    }
+    let (n_lo, c): (u64, bool) = std.u64.carrying_add(q_lo, 1u64, false)
+    let n_hi: u32 = if c { q_hi + 1u32 } else { q_hi }
+    (n_lo, n_hi)
+}
+
+/// Exact decimal addition (`a + b`) with automatic scale alignment and HalfEven fallback on 96-bit boundary.
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal fails { BeancountError } {
+    if a.is_zero() { return b }
+    if b.is_zero() { return a }
+
+    let a_lo: u64 = a.lo
+    let a_hi: u32 = a.hi
+    let a_sc: u32 = a.flags & DEC_SCALE_MASK
+    let a_neg: bool = a.is_negative()
+
+    let b_lo: u64 = b.lo
+    let b_hi: u32 = b.hi
+    let b_sc: u32 = b.flags & DEC_SCALE_MASK
+    let b_neg: bool = b.is_negative()
+
+    // Fast path: identical scale and both fit in 64-bit mantissa
+    if a_sc == b_sc && a_hi == 0u32 && b_hi == 0u32 {
+        if a_neg == b_neg {
+            let (s, c): (u64, bool) = std.u64.carrying_add(a_lo, b_lo, false)
+            return dec_make(s, if c { 1u32 } else { 0u32 }, a_neg, a_sc)
+        } else if a_lo >= b_lo {
+            return dec_make(a_lo - b_lo, 0u32, a_neg, a_sc)
+        } else {
+            return dec_make(b_lo - a_lo, 0u32, b_neg, a_sc)
+        }
+    }
+
+    // Align scales
+    let sticky_a: bool = false
+    let sticky_b: bool = false
+    while a_sc < b_sc {
+        let diff: u32 = b_sc - a_sc
+        match u96_mul_pow10(a_lo, a_hi, diff) {
+            .Some((n_lo, n_hi)) => {
+                a_lo = n_lo
+                a_hi = n_hi
+                a_sc = b_sc
+            },
+            .None => {
+                // Scale down b by 1 digit with HalfEven
+                let (nb_lo, nb_hi, rem): (u64, u32, u64) = u96_div_rem_u64(b_lo, b_hi, 10u64)
+                let (rb_lo, rb_hi): (u64, u32) = u96_div10_half_even(b_lo, b_hi, sticky_b)
+                sticky_b = sticky_b || (rem != 0u64)
+                let _ = (nb_lo, nb_hi)
+                b_lo = rb_lo
+                b_hi = rb_hi
+                b_sc -= 1u32
+            },
+        }
+    }
+    while b_sc < a_sc {
+        let diff: u32 = a_sc - b_sc
+        match u96_mul_pow10(b_lo, b_hi, diff) {
+            .Some((n_lo, n_hi)) => {
+                b_lo = n_lo
+                b_hi = n_hi
+                b_sc = a_sc
+            },
+            .None => {
+                let (na_lo, na_hi, rem): (u64, u32, u64) = u96_div_rem_u64(a_lo, a_hi, 10u64)
+                let (ra_lo, ra_hi): (u64, u32) = u96_div10_half_even(a_lo, a_hi, sticky_a)
+                sticky_a = sticky_a || (rem != 0u64)
+                let _ = (na_lo, na_hi)
+                a_lo = ra_lo
+                a_hi = ra_hi
+                a_sc -= 1u32
+            },
+        }
+    }
+
+    let sc: u32 = a_sc
+    if a_neg == b_neg {
+        match u96_add(a_lo, a_hi, b_lo, b_hi) {
+            .Some((s_lo, s_hi)) => dec_make(s_lo, s_hi, a_neg, sc),
+            .None => {
+                if sc == 0u32 {
+                    fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+                }
+                // Sum overflowed 96 bits by at most 1 bit (bit 96 = 1); divide 97-bit sum by 10.
+                let (s_lo, c0): (u64, bool) = std.u64.carrying_add(a_lo, b_lo, false)
+                let hi64: u64 = a_hi.to_u64() + b_hi.to_u64() + (if c0 { 1u64 } else { 0u64 })
+                let (q0, q1, _, rem): (u64, u64, u64, u64) = u192_div_rem_u64(s_lo, hi64, 0u64, 10u64)
+                let rup: bool = rem > 5u64 || (rem == 5u64 && (q0 & 1u64) == 1u64)
+                let r_lo: u64 = q0
+                let r_hi: u32 = q1.to_u32()
+                if rup {
+                    let .Some((u_lo, u_hi)) = u96_add(r_lo, r_hi, 1u64, 0u32) else {
+                        fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+                    }
+                    r_lo = u_lo
+                    r_hi = u_hi
+                }
+                dec_make(r_lo, r_hi, a_neg, sc - 1u32)
+            },
+        }
+    } else {
+        match u96_cmp(a_lo, a_hi, b_lo, b_hi) {
+            .Equal => dec_make(0u64, 0u32, false, sc),
+            .Greater => {
+                let (d_lo, d_hi): (u64, u32) = u96_sub(a_lo, a_hi, b_lo, b_hi)
+                dec_make(d_lo, d_hi, a_neg, sc)
+            },
+            .Less => {
+                let (d_lo, d_hi): (u64, u32) = u96_sub(b_lo, b_hi, a_lo, a_hi)
+                dec_make(d_lo, d_hi, b_neg, sc)
+            },
+        }
+    }
+}
+
+/// Exact decimal subtraction (`a - b`).
+@inline
+pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal fails { BeancountError } {
+    a.add(b.neg())?
+}
+
+/// Exact decimal multiplication (`a * b`) using full 192-bit intermediate precision.
+pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal fails { BeancountError } {
+    let sc_sum: u32 = (a.flags & DEC_SCALE_MASK) + (b.flags & DEC_SCALE_MASK)
+    if a.is_zero() || b.is_zero() {
+        let zsc: u32 = if sc_sum <= 28u32 { sc_sum } else { 28u32 }
+        return dec_make(0u64, 0u32, false, zsc)
+    }
+    let neg: bool = a.is_negative() != b.is_negative()
+
+    // Fast path: 64x64 -> 128 when scale fits <= 28 and high <= u32.MAX
+    if a.hi == 0u32 && b.hi == 0u32 && sc_sum <= 28u32 {
+        let p: std.u64.Wide = std.u64.mul_wide(a.lo, b.lo)
+        if p.hi <= 0xffff_ffffu64 {
+            return dec_make(p.lo, p.hi.to_u32(), neg, sc_sum)
+        }
+    }
+
+    let (w0, w1, w2): (u64, u64, u64) = u96_mul_u96_to_192(a.lo, a.hi, b.lo, b.hi)
+    let sc: u32 = sc_sum
+    let sticky: bool = false
+    let last_rem: u64 = 0u64
+    let shifted: bool = false
+
+    while sc > 28u32 || w2 != 0u64 || w1 > 0xffff_ffffu64 {
+        if sc == 0u32 {
+            fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+        }
+        if shifted && last_rem != 0u64 {
+            sticky = true
+        }
+        let (q0, q1, q2, rem): (u64, u64, u64, u64) = u192_div_rem_u64(w0, w1, w2, 10u64)
+        w0 = q0
+        w1 = q1
+        w2 = q2
+        last_rem = rem
+        shifted = true
+        sc -= 1u32
+    }
+
+    let r_lo: u64 = w0
+    let r_hi: u32 = w1.to_u32()
+    if shifted {
+        let rup: bool = if last_rem > 5u64 {
+            true
+        } else if last_rem == 5u64 {
+            sticky || ((r_lo & 1u64) == 1u64)
+        } else {
+            false
+        }
+        if rup {
+            match u96_add(r_lo, r_hi, 1u64, 0u32) {
+                .Some((u_lo, u_hi)) => {
+                    r_lo = u_lo
+                    r_hi = u_hi
+                },
+                .None => {
+                    if sc == 0u32 {
+                        fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+                    }
+                    // 2^96 / 10 = 7_922_816_251_426_433_759_354_395_033.6 -> rounds to ...34
+                    let (q0, q1, _, _): (u64, u64, u64, u64) = u192_div_rem_u64(0u64, 0x1_0000_0000u64, 0u64, 10u64)
+                    r_lo = q0 + 1u64
+                    r_hi = q1.to_u32()
+                    sc -= 1u32
+                },
+            }
+        }
+    }
+    dec_make(r_lo, r_hi, neg, sc)
+}
+
+/// 128-bit comparison helper `(a_lo, a_hi)` vs `(b_lo, b_hi)`.
+@inline(always)
+priv fn u128_cmp(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> Ordering {
+    if a_hi < b_hi { return .Less }
+    if a_hi > b_hi { return .Greater }
+    if a_lo < b_lo { return .Less }
+    if a_lo > b_lo { return .Greater }
+    .Equal
+}
+
+/// 128-bit subtraction `(a_lo, a_hi) - (b_lo, b_hi)` assuming `a >= b`.
+@inline(always)
+@overflow(wrap)
+priv fn u128_sub(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let (lo, b0): (u64, bool) = std.u64.borrowing_sub(a_lo, b_lo, false)
+    (lo, a_hi - b_hi - (if b0 { 1u64 } else { 0u64 }))
+}
+
+/// Exact 192-bit by 96-bit binary long division (`den > 0`).
+/// Returns `(q0, q1, q2, r_lo, r_hi)` where `r < den`.
+@overflow(wrap)
+priv fn u192_div_rem_u96(n0: u64, n1: u64, n2: u64, d_lo: u64, d_hi: u32) -> (u64, u64, u64, u64, u32) {
+    let d_hi64: u64 = d_hi.to_u64()
+    if d_hi == 0u32 {
+        let (q0, q1, q2, rem): (u64, u64, u64, u64) = u192_div_rem_u64(n0, n1, n2, d_lo)
+        return (q0, q1, q2, rem, 0u32)
+    }
+    let q0: u64 = 0u64
+    let q1: u64 = 0u64
+    let q2: u64 = 0u64
+    let r_lo: u64 = 0u64
+    let r_hi: u64 = 0u64
+
+    let bit: u64 = 192u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let n_bit: u64 = if bit >= 128u64 {
+            (n2 >> (bit - 128u64)) & 1u64
+        } else if bit >= 64u64 {
+            (n1 >> (bit - 64u64)) & 1u64
+        } else {
+            (n0 >> bit) & 1u64
+        }
+        // Shift remainder left by 1 and bring in n_bit (remainder < d < 2^96, so r_hi < 2^33 -> never overflows u64)
+        let carry_lo: u64 = r_lo >> 63u64
+        r_lo = (r_lo << 1u64) | n_bit
+        r_hi = (r_hi << 1u64) | carry_lo
+
+        if !(u128_cmp(r_lo, r_hi, d_lo, d_hi64) is .Less) {
+            let (nr_lo, nr_hi): (u64, u64) = u128_sub(r_lo, r_hi, d_lo, d_hi64)
+            r_lo = nr_lo
+            r_hi = nr_hi
+            if bit >= 128u64 {
+                q2 = q2 | (1u64 << (bit - 128u64))
+            } else if bit >= 64u64 {
+                q1 = q1 | (1u64 << (bit - 64u64))
+            } else {
+                q0 = q0 | (1u64 << bit)
+            }
+        }
+    }
+    (q0, q1, q2, r_lo, r_hi.to_u32())
+}
+
+/// Exact decimal division (`a / b`) up to 28 fractional digits with HalfEven rounding
+/// matching `rust_decimal::Decimal`. Fails `DivisionByZero` or `DecimalOverflow`.
+@overflow(wrap)
+pub fn Decimal.div(a: Decimal, b: Decimal) -> Decimal fails { BeancountError } {
+    if b.is_zero() {
+        fail BeancountError.DivisionByZero { offset: 0u64, line: 0u64 }
+    }
+    if a.is_zero() {
+        return Decimal.ZERO
+    }
+    let neg: bool = a.is_negative() != b.is_negative()
+    let sa: u32 = a.flags & DEC_SCALE_MASK
+    let sb: u32 = b.flags & DEC_SCALE_MASK
+
+    // Build 192-bit numerator = |a| * 10^sb (at most 96 + 94 = 190 bits, never overflows 192 bits!)
+    let n0: u64 = a.lo
+    let n1: u64 = a.hi.to_u64()
+    let n2: u64 = 0u64
+    let rem_sb: u32 = sb
+    while rem_sb > 0u32 {
+        let step: u32 = if rem_sb > 19u32 { 19u32 } else { rem_sb }
+        let (m0, m1, m2, _): (u64, u64, u64, bool) = u192_mul_u64(n0, n1, n2, POW10_U64[step.to_u64()])
+        n0 = m0
+        n1 = m1
+        n2 = m2
+        rem_sb -= step
+    }
+
+    let (q0, q1, q2, r_lo, r_hi): (u64, u64, u64, u64, u32) = u192_div_rem_u96(n0, n1, n2, b.lo, b.hi)
+    let sc: u32 = sa
+
+    // If integer quotient exceeds 96 bits, reduce scale with HalfEven rounding
+    if q2 != 0u64 || q1 > 0xffff_ffffu64 {
+        let sticky: bool = (r_lo | r_hi.to_u64()) != 0u64
+        let last_rem: u64 = 0u64
+        let shifted: bool = false
+        while q2 != 0u64 || q1 > 0xffff_ffffu64 {
+            if sc == 0u32 {
+                fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+            }
+            if shifted && last_rem != 0u64 {
+                sticky = true
+            }
+            let (dq0, dq1, dq2, rem): (u64, u64, u64, u64) = u192_div_rem_u64(q0, q1, q2, 10u64)
+            q0 = dq0
+            q1 = dq1
+            q2 = dq2
+            last_rem = rem
+            shifted = true
+            sc -= 1u32
+        }
+        let res_lo: u64 = q0
+        let res_hi: u32 = q1.to_u32()
+        let rup: bool = if last_rem > 5u64 {
+            true
+        } else if last_rem == 5u64 {
+            sticky || ((res_lo & 1u64) == 1u64)
+        } else {
+            false
+        }
+        if rup {
+            let .Some((u_lo, u_hi)) = u96_add(res_lo, res_hi, 1u64, 0u32) else {
+                fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+            }
+            res_lo = u_lo
+            res_hi = u_hi
+        }
+        return dec_make(res_lo, res_hi, neg, sc)
+    }
+
+    let ql: u64 = q0
+    let qh: u32 = q1.to_u32()
+    let rl: u64 = r_lo
+    let rh: u32 = r_hi
+    let b_hi64: u64 = b.hi.to_u64()
+
+    // Extract fractional digits until remainder is 0, scale reaches 28, or 96-bit mantissa is full
+    while (rl | rh.to_u64()) != 0u64 && sc < 28u32 {
+        let .Some((t_lo, t_hi)) = u96_mul_u64(ql, qh, 10u64) else { break }
+
+        // Compute r10 = r * 10 in 128 bits (r < b < 2^96 -> r*10 < 2^100, fits easily in 128 bits)
+        let p0: std.u64.Wide = std.u64.mul_wide(rl, 10u64)
+        let r10_lo: u64 = p0.lo
+        let r10_hi: u64 = rh.to_u64() * 10u64 + p0.hi
+
+        // Find decimal digit d in 0..=9 such that d * b <= r10 < (d + 1) * b
+        let d: u64 = 0u64
+        let rem_lo: u64 = r10_lo
+        let rem_hi: u64 = r10_hi
+        if b.hi == 0u32 && rem_hi < b.lo {
+            let (qd, rd): (u64, u64) = std.u64.div_rem_wide(std.u64.Wide { hi: rem_hi, lo: rem_lo }, b.lo) ?? (0u64, 0u64)
+            d = qd
+            rem_lo = rd
+            rem_hi = 0u64
+        } else {
+            while !(u128_cmp(rem_lo, rem_hi, b.lo, b_hi64) is .Less) {
+                let (nl, nh): (u64, u64) = u128_sub(rem_lo, rem_hi, b.lo, b_hi64)
+                rem_lo = nl
+                rem_hi = nh
+                d += 1u64
+            }
+        }
+
+        let .Some((nq_lo, nq_hi)) = u96_add(t_lo, t_hi, d, 0u32) else { break }
+        ql = nq_lo
+        qh = nq_hi
+        rl = rem_lo
+        rh = rem_hi.to_u32()
+        sc += 1u32
+    }
+
+    // HalfEven rounding on remaining fractional remainder `rl, rh` vs `b`
+    if (rl | rh.to_u64()) != 0u64 {
+        let two_lo: u64 = rl << 1u64
+        let two_hi: u64 = (rh.to_u64() << 1u64) | (rl >> 63u64)
+        let c: Ordering = u128_cmp(two_lo, two_hi, b.lo, b_hi64)
+        let rup: bool = (c is .Greater) || ((c is .Equal) && ((ql & 1u64) == 1u64))
+        if rup {
+            match u96_add(ql, qh, 1u64, 0u32) {
+                .Some((u_lo, u_hi)) => {
+                    ql = u_lo
+                    qh = u_hi
+                },
+                .None => {
+                    if sc == 0u32 {
+                        fail BeancountError.DecimalOverflow { offset: 0u64, line: 0u64 }
+                    }
+                    let (dq0, dq1, _, _): (u64, u64, u64, u64) = u192_div_rem_u64(0u64, 0x1_0000_0000u64, 0u64, 10u64)
+                    ql = dq0 + 1u64
+                    qh = dq1.to_u32()
+                    sc -= 1u32
+                },
+            }
+        }
+    }
+
+    dec_make(ql, qh, neg, sc)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (Zero-Alloc Buffer + Owned `str` + `std.Show`)
+// ---------------------------------------------------------------------------
+
+/// Format `x` into `out` with zero heap allocations; returns bytes written (`<= 32`).
+pub fn Decimal.write_into(x: Decimal, mut out: [u8]) -> u64 fails { BeancountError } {
+    let digits: [u8; 32] = [0u8; 32]
+    let dlen: u64 = 0u64
+    let lo: u64 = x.lo
+    let hi: u32 = x.hi
+    if (lo | hi.to_u64()) == 0u64 {
+        digits[0u64] = 48u8
+        dlen = 1u64
+    } else {
+        while (lo | hi.to_u64()) != 0u64 {
+            let (q_lo, q_hi, rem): (u64, u32, u64) = u96_div_rem_u64(lo, hi, 10u64)
+            digits[dlen] = (48u64 + rem).to_u8()
+            dlen += 1u64
+            lo = q_lo
+            hi = q_hi
+        }
+    }
+
+    let sc: u64 = (x.flags & DEC_SCALE_MASK).to_u64()
+    let neg: bool = x.is_negative()
+    let needed: u64 = (if neg { 1u64 } else { 0u64 }) + (if sc == 0u64 {
+        dlen
+    } else if dlen > sc {
+        dlen + 1u64
+    } else {
+        sc + 2u64
+    })
+    if needed > out.len() {
+        fail BeancountError.BufferTooSmall { needed: needed, capacity: out.len() }
+    }
+
+    let w: u64 = 0u64
+    if neg {
+        out[w] = 45u8
+        w += 1u64
+    }
+    if sc == 0u64 {
+        let i: u64 = dlen
+        while i > 0u64 {
+            i -= 1u64
+            out[w] = digits[i]
+            w += 1u64
+        }
+    } else if dlen > sc {
+        let int_len: u64 = dlen - sc
+        let i: u64 = 0u64
+        while i < int_len {
+            out[w] = digits[dlen - 1u64 - i]
+            w += 1u64
+            i += 1u64
+        }
+        out[w] = 46u8
+        w += 1u64
+        let j: u64 = sc
+        while j > 0u64 {
+            j -= 1u64
+            out[w] = digits[j]
+            w += 1u64
+        }
+    } else {
+        out[w] = 48u8
+        w += 1u64
+        out[w] = 46u8
+        w += 1u64
+        let zeros: u64 = sc - dlen
+        let z: u64 = 0u64
+        while z < zeros {
+            out[w] = 48u8
+            w += 1u64
+            z += 1u64
+        }
+        let j: u64 = dlen
+        while j > 0u64 {
+            j -= 1u64
+            out[w] = digits[j]
+            w += 1u64
+        }
+    }
+    w
+}
+
+/// Format `x` as an owned decimal string.
+pub fn Decimal.to_str(x: Decimal) -> str {
+    let buf: [u8; 36] = [0u8; 36]
+    let .Ok(n) = try x.write_into(mut buf) else { return "0" }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = buf[i]
+        if b < 128u8 {
+            s.push_byte(b)
+        }
+        i += 1u64
+    }
+    s
+}
+
+impl std.Show for Decimal {
+    fn show(x: Self, mut s: str) {
+        let buf: [u8; 36] = [0u8; 36]
+        let .Ok(n) = try x.write_into(mut buf) else { return }
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = buf[i]
+            if b < 128u8 {
+                s.push_byte(b)
+            }
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing: Exact Decimal Literals (with `,` thousands separators)
+// ---------------------------------------------------------------------------
+
+/// Parse a decimal number literal from `data` starting at `pos` (supporting optional
+/// leading `+`/`-`, optional spaces after `-` in Beancount expressions, `,` thousands
+/// separators, `.5`, `1.`, and up to 28 fractional digits).
+/// Returns `(Decimal, next_pos)`.
+pub fn parse_decimal_at(data: [u8], start: u64, line: u64) -> (Decimal, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    let pos: u64 = start
+    if pos >= n {
+        fail BeancountError.InvalidDecimal { offset: pos, line: line }
+    }
+
+    let neg: bool = false
+    if data[pos] == 45u8 {
+        neg = true
+        pos += 1u64
+        while pos < n && is_hspace(data[pos]) {
+            pos += 1u64
+        }
+    } else if data[pos] == 43u8 {
+        pos += 1u64
+        while pos < n && is_hspace(data[pos]) {
+            pos += 1u64
+        }
+    }
+
+    let lo: u64 = 0u64
+    let hi: u32 = 0u32
+    let scale: u32 = 0u32
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    let prev_comma: bool = false
+    let digits_start: u64 = pos
+
+    while pos < n {
+        let b: u8 = data[pos]
+        if is_digit(b) {
+            saw_digit = true
+            prev_comma = false
+            let d: u64 = (b - 48u8).to_u64()
+            if saw_dot {
+                if scale >= 28u32 {
+                    fail BeancountError.DecimalOverflow { offset: pos, line: line }
+                }
+                scale += 1u32
+            }
+            // Fast 64-bit accumulation path (handles up to 18 digits cleanly)
+            if hi == 0u32 && lo <= 1_844_674_407_370_955_160u64 {
+                lo = lo * 10u64 + d
+            } else {
+                let .Some((m_lo, m_hi)) = u96_mul_u64(lo, hi, 10u64) else {
+                    fail BeancountError.DecimalOverflow { offset: pos, line: line }
+                }
+                let .Some((a_lo, a_hi)) = u96_add(m_lo, m_hi, d, 0u32) else {
+                    fail BeancountError.DecimalOverflow { offset: pos, line: line }
+                }
+                lo = a_lo
+                hi = a_hi
+            }
+            pos += 1u64
+        } else if b == 44u8 {
+            // Comma thousands separator: only valid in integer part, not leading or repeated
+            if saw_dot || !saw_digit || prev_comma {
+                break
+            }
+            // Peek ahead: if next byte isn't a digit, comma belongs to outer syntax (e.g. `{100 USD, 2026-01-01}`)
+            if pos + 1u64 >= n || !is_digit(data[pos + 1u64]) {
+                break
+            }
+            prev_comma = true
+            pos += 1u64
+        } else if b == 46u8 {
+            if saw_dot {
+                fail BeancountError.InvalidDecimal { offset: pos, line: line }
+            }
+            saw_dot = true
+            prev_comma = false
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+
+    if !saw_digit || pos == digits_start {
+        fail BeancountError.InvalidDecimal { offset: start, line: line }
+    }
+    (dec_make(lo, hi, neg, scale), pos)
+}
+
+/// Parse an exact `Decimal` from a full byte slice (rejecting trailing garbage).
+pub fn Decimal.parse_bytes(data: [u8]) -> Decimal fails { BeancountError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    while pos < n && is_hspace(data[pos]) {
+        pos += 1u64
+    }
+    let (val, end): (Decimal, u64) = parse_decimal_at(data, pos, 1u64)?
+    while end < n && is_hspace(data[end]) {
+        end += 1u64
+    }
+    if end != n {
+        fail BeancountError.InvalidDecimal { offset: end, line: 1u64 }
+    }
+    val
+}
+
+/// Parse an exact `Decimal` from a `str`.
+pub fn Decimal.parse(s: str) -> Decimal fails { BeancountError } {
+    Decimal.parse_bytes(s)?
+}
+
+// ---------------------------------------------------------------------------
+// Beancount Arithmetic Expression Evaluator (+, -, *, /, unary, parentheses)
+// ---------------------------------------------------------------------------
+
+priv fn skip_hspaces(data: [u8], pos: u64) -> u64 {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    p
+}
+
+/// Evaluate a Beancount arithmetic expression starting at `pos` (`+`, `-`, `*`, `/`,
+/// unary negation `-(...)` / `- 1`, and parenthesized sub-expressions, with `*`/`/`
+/// binding tighter than `+`/`-` and left-to-right associativity).
+/// Zero heap allocations; recursion bounded by `max_depth`.
+pub fn eval_expr_at(
+    data: [u8],
+    pos: u64,
+    line: u64,
+    max_depth: u64,
+) -> (Decimal, u64) fails { BeancountError } {
+    eval_sum(data, pos, line, 0u64, max_depth)?
+}
+
+priv fn eval_sum(
+    data: [u8],
+    pos: u64,
+    line: u64,
+    depth: u64,
+    max_depth: u64,
+) -> (Decimal, u64) fails { BeancountError } {
+    let (acc, p): (Decimal, u64) = eval_product(data, pos, line, depth, max_depth)?
+    let n: u64 = data.len()
+    loop {
+        let p_ws: u64 = skip_hspaces(data, p)
+        if p_ws >= n {
+            break
+        }
+        let op: u8 = data[p_ws]
+        if op != 43u8 && op != 45u8 {
+            break
+        }
+        let rhs_start: u64 = skip_hspaces(data, p_ws + 1u64)
+        let (rhs, next_p): (Decimal, u64) = eval_product(data, rhs_start, line, depth, max_depth)?
+        let combined: Decimal = if op == 43u8 {
+            acc.add(rhs) catch {
+                BeancountError.DecimalOverflow { .. } => fail BeancountError.DecimalOverflow { offset: p_ws, line: line },
+                other => fail other,
+            }
+        } else {
+            acc.sub(rhs) catch {
+                BeancountError.DecimalOverflow { .. } => fail BeancountError.DecimalOverflow { offset: p_ws, line: line },
+                other => fail other,
+            }
+        }
+        acc = combined
+        p = next_p
+    }
+    (acc, p)
+}
+
+priv fn eval_product(
+    data: [u8],
+    pos: u64,
+    line: u64,
+    depth: u64,
+    max_depth: u64,
+) -> (Decimal, u64) fails { BeancountError } {
+    let (acc, p): (Decimal, u64) = eval_unary(data, pos, line, depth, max_depth)?
+    let n: u64 = data.len()
+    loop {
+        let p_ws: u64 = skip_hspaces(data, p)
+        if p_ws >= n {
+            break
+        }
+        let op: u8 = data[p_ws]
+        if op != 42u8 && op != 47u8 {
+            break
+        }
+        let rhs_start: u64 = skip_hspaces(data, p_ws + 1u64)
+        let (rhs, next_p): (Decimal, u64) = eval_unary(data, rhs_start, line, depth, max_depth)?
+        let combined: Decimal = if op == 42u8 {
+            acc.mul(rhs) catch {
+                BeancountError.DecimalOverflow { .. } => fail BeancountError.DecimalOverflow { offset: p_ws, line: line },
+                other => fail other,
+            }
+        } else {
+            acc.div(rhs) catch {
+                BeancountError.DivisionByZero { .. } => fail BeancountError.DivisionByZero { offset: p_ws, line: line },
+                BeancountError.DecimalOverflow { .. } => fail BeancountError.DecimalOverflow { offset: p_ws, line: line },
+                other => fail other,
+            }
+        }
+        acc = combined
+        p = next_p
+    }
+    (acc, p)
+}
+
+priv fn eval_unary(
+    data: [u8],
+    pos: u64,
+    line: u64,
+    depth: u64,
+    max_depth: u64,
+) -> (Decimal, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    let p: u64 = skip_hspaces(data, pos)
+    if p >= n {
+        fail BeancountError.InvalidDecimal { offset: p, line: line }
+    }
+    let b: u8 = data[p]
+    if b == 45u8 {
+        let after: u64 = skip_hspaces(data, p + 1u64)
+        if after < n && (data[after] == 40u8 || data[after] == 45u8 || data[after] == 43u8) {
+            if depth >= max_depth {
+                fail BeancountError.NestingTooDeep { offset: p, line: line, limit: max_depth }
+            }
+            let (v, next_p): (Decimal, u64) = eval_unary(data, after, line, depth + 1u64, max_depth)?
+            return (v.neg(), next_p)
+        }
+        return parse_decimal_at(data, p, line)?
+    }
+    if b == 43u8 {
+        let after: u64 = skip_hspaces(data, p + 1u64)
+        if after < n && (data[after] == 40u8 || data[after] == 45u8 || data[after] == 43u8) {
+            if depth >= max_depth {
+                fail BeancountError.NestingTooDeep { offset: p, line: line, limit: max_depth }
+            }
+            return eval_unary(data, after, line, depth + 1u64, max_depth)?
+        }
+        return parse_decimal_at(data, p, line)?
+    }
+    if b == 40u8 {
+        if depth >= max_depth {
+            fail BeancountError.NestingTooDeep { offset: p, line: line, limit: max_depth }
+        }
+        let inner: u64 = skip_hspaces(data, p + 1u64)
+        let (v, after_inner): (Decimal, u64) = eval_sum(data, inner, line, depth + 1u64, max_depth)?
+        let close_p: u64 = skip_hspaces(data, after_inner)
+        if close_p >= n || data[close_p] != 41u8 {
+            fail BeancountError.InvalidDecimal { offset: close_p, line: line }
+        }
+        return (v, close_p + 1u64)
+    }
+    parse_decimal_at(data, p, line)?
+}
+
+/// Evaluate a standalone Beancount decimal expression string (rejecting trailing tokens).
+pub fn eval_expr(s: str) -> Decimal fails { BeancountError } {
+    let data: [u8] = s
+    let (v, end): (Decimal, u64) = eval_expr_at(data, 0u64, 1u64, DEFAULT_MAX_EXPR_DEPTH)?
+    let p: u64 = skip_hspaces(data, end)
+    if p != data.len() {
+        fail BeancountError.InvalidDecimal { offset: p, line: 1u64 }
+    }
+    v
+}

@@ -1,0 +1,644 @@
+/// Comprehensive Beancount v2/v3 parser, all 12 directives, all 7 top-level
+/// control directives, metadata types, cost/price specs, upstream rejections,
+/// and canonical `BeancountWriter` round-trip tests.
+namespace beancount
+
+test "parse_all_12_directives_and_7_controls" {
+    let src: str = """
+* Ledger Header
+; Full feature ledger
+option "title" "Personal & SaaS Ledger"
+option "operating_currency" "USD"
+option "operating_currency" "BRL"
+plugin "beancount.plugins.auto_accounts"
+plugin "beancount.plugins.leafonly" "strict=true"
+include "accounts/2026.beancount"
+
+pushtag #fy2026
+pushmeta source: "bank-import"
+
+2026-01-01 commodity USD
+  name: "US Dollar"
+2026-01-01 commodity /CLZ26
+2026-01-01 open Assets:Bank:Checking USD, BRL "STRICT"
+  institution: "Acme Bank"
+2026-01-01 open Assets:Brokerage VTI, USD "FIFO"
+2026-01-01 open Equity:Opening-Balances
+2026-01-01 open Expenses:Cloud
+2026-01-01 open Income:SaaS
+2026-01-01 pad Assets:Bank:Checking Equity:Opening-Balances
+2026-01-02 balance Assets:Bank:Checking 10,000.00 ~ 0.01 USD
+
+2026-01-15 * "Vanguard" "Buy ETF shares" #investing ^order-101
+  verified: TRUE
+  reviewed_on: 2026-01-16
+  ref_tag: #q1
+  ref_account: Assets:Brokerage
+  ref_currency: VTI
+  fee_rate: 0.0003
+  fee_amt: 3.00 USD
+  Assets:Brokerage  10 VTI {100.00 USD, 2026-01-15, "lot-1"} @ 101.50 USD
+    lot_note: "initial buy"
+    taxable: FALSE
+  ! Assets:Bank:Checking  -1,000.00 USD
+
+2026-01-20 price VTI 105.25 USD
+2026-01-25 event "location" "Sao Paulo, \\"BR\\""
+2026-01-26 note Assets:Bank:Checking "Verified Q1 statement"
+2026-01-27 document Assets:Bank:Checking "docs/2026-01.pdf" #archive
+2026-01-28 query "monthly_cloud" "SELECT account, sum(position) WHERE account ~ 'Expenses:Cloud'"
+2026-01-29 custom "budget" Expenses:Cloud "monthly" 500.00 USD TRUE 2026-02-01
+2026-12-31 close Assets:Brokerage
+
+popmeta source:
+poptag #fy2026
+
+2026-12-31 txn "Year end check"
+  Expenses:Cloud  50.00 USD
+  Assets:Bank:Checking
+"""
+    let file: BeancountFile = parse(src)?
+    assert file.options.len() == 3u64
+    assert file.option("title") == .Some("Personal & SaaS Ledger")
+    assert file.option("operating_currency") == .Some("USD")
+    assert file.option("missing") == .None
+
+    assert file.plugins.len() == 2u64
+    assert file.plugins[0u64].name == "beancount.plugins.auto_accounts"
+    assert file.plugins[0u64].config == .None
+    assert file.plugins[1u64].config == .Some("strict=true")
+
+    assert file.includes.len() == 1u64
+    assert file.includes[0u64].path == "accounts/2026.beancount"
+
+    // 18 dated directives in total
+    assert file.directives.len() == 18u64
+
+    // Check Open directive with currencies + booking method + pushmeta + local meta
+    match file.directives[2u64].content.clone() {
+        .Open(o) => {
+            assert o.account == "Assets:Bank:Checking"
+            assert o.currencies.len() == 2u64
+            assert o.currencies[0u64] == "USD"
+            assert o.currencies[1u64] == "BRL"
+            assert o.booking_method == .Some("STRICT")
+            assert booking_method_from_str("STRICT") == .Strict
+        },
+        _ => assert false,
+    }
+    assert find_meta(file.directives[2u64].metadata, "institution") == .Some(.StringVal("Acme Bank"))
+    assert find_meta(file.directives[2u64].metadata, "source") == .Some(.StringVal("bank-import"))
+
+    // Check Balance with explicit tolerance
+    match file.directives[8u64].content.clone() {
+        .Balance(b) => {
+            assert b.account == "Assets:Bank:Checking"
+            assert b.amount.value == Decimal.parse("10000.00")?
+            assert b.amount.currency == "USD"
+            assert b.tolerance == .Some(Decimal.parse("0.01")?)
+        },
+        _ => assert false,
+    }
+
+    // Check Transaction with tags (stack + inline), links, all 8 metadata types, cost, price, posting metadata
+    let txn_dir: Directive = file.directives[9u64].clone()
+    assert find_meta(txn_dir.metadata, "verified") == .Some(.BoolVal(true))
+    assert find_meta(txn_dir.metadata, "reviewed_on") == .Some(.DateVal(Date.parse("2026-01-16")?))
+    assert find_meta(txn_dir.metadata, "ref_tag") == .Some(.TagVal("q1"))
+    assert find_meta(txn_dir.metadata, "ref_account") == .Some(.AccountVal("Assets:Brokerage"))
+    assert find_meta(txn_dir.metadata, "ref_currency") == .Some(.CurrencyVal("VTI"))
+    assert find_meta(txn_dir.metadata, "fee_rate") == .Some(.NumberVal(Decimal.parse("0.0003")?))
+    assert find_meta(txn_dir.metadata, "fee_amt") == .Some(.AmountVal(Amount { value: Decimal.parse("3.00")?, currency: "USD" }))
+
+    match txn_dir.content {
+        .Transaction(t) => {
+            assert t.flag == .Some(42u8)
+            assert t.payee == .Some("Vanguard")
+            assert t.narration == .Some("Buy ETF shares")
+            assert t.tags.len() == 2u64
+            assert t.tags[0u64] == "fy2026"
+            assert t.tags[1u64] == "investing"
+            assert t.links.len() == 1u64
+            assert t.links[0u64] == "order-101"
+            assert t.postings.len() == 2u64
+
+            let p0: Posting = t.postings[0u64].clone()
+            assert p0.account == "Assets:Brokerage"
+            assert p0.amount == .Some(Amount { value: Decimal.parse("10")?, currency: "VTI" })
+            match p0.cost {
+                .Some(cs) => {
+                    assert !cs.total_cost
+                    assert cs.amount == .Some(Amount { value: Decimal.parse("100.00")?, currency: "USD" })
+                    assert cs.date == .Some(Date.parse("2026-01-15")?)
+                    assert cs.label == .Some("lot-1")
+                    assert !cs.merge
+                },
+                .None => assert false,
+            }
+            match p0.price {
+                .Some(pr) => {
+                    assert pr.kind == .Unit
+                    assert pr.amount == Amount { value: Decimal.parse("101.50")?, currency: "USD" }
+                },
+                .None => assert false,
+            }
+            assert find_meta(p0.metadata, "lot_note") == .Some(.StringVal("initial buy"))
+            assert find_meta(p0.metadata, "taxable") == .Some(.BoolVal(false))
+
+            let p1: Posting = t.postings[1u64].clone()
+            assert p1.flag == .Some(33u8)
+            assert p1.amount == .Some(Amount { value: Decimal.parse("-1000.00")?, currency: "USD" })
+        },
+        _ => assert false,
+    }
+
+    // Check Event escape unescaping
+    match file.directives[11u64].content.clone() {
+        .Event(ev) => {
+            assert ev.name == "location"
+            assert ev.value == "Sao Paulo, \"BR\""
+        },
+        _ => assert false,
+    }
+
+    // Check Note, Document, Query, Custom
+    match file.directives[12u64].content.clone() {
+        .Note(n) => {
+            assert n.account == "Assets:Bank:Checking"
+            assert n.comment == "Verified Q1 statement"
+        },
+        _ => assert false,
+    }
+    match file.directives[13u64].content.clone() {
+        .Document(doc) => {
+            assert doc.account == "Assets:Bank:Checking"
+            assert doc.path == "docs/2026-01.pdf"
+        },
+        _ => assert false,
+    }
+    match file.directives[14u64].content.clone() {
+        .Query(q) => {
+            assert q.name == "monthly_cloud"
+            assert q.sql == "SELECT account, sum(position) WHERE account ~ 'Expenses:Cloud'"
+        },
+        _ => assert false,
+    }
+    match file.directives[15u64].content.clone() {
+        .Custom(cu) => {
+            assert cu.type_name == "budget"
+            assert cu.values.len() == 5u64
+            assert cu.values[0u64] == .AccountVal("Expenses:Cloud")
+            assert cu.values[1u64] == .StringVal("monthly")
+            assert cu.values[2u64] == .AmountVal(Amount { value: Decimal.parse("500.00")?, currency: "USD" })
+            assert cu.values[3u64] == .BoolVal(true)
+            assert cu.values[4u64] == .DateVal(Date.parse("2026-02-01")?)
+        },
+        _ => assert false,
+    }
+
+    // After poptag & popmeta, final txn has neither fy2026 tag nor source metadata!
+    let last_dir: Directive = file.directives[17u64].clone()
+    assert last_dir.metadata.is_empty()
+    match last_dir.content {
+        .Transaction(t) => {
+            assert t.flag == .None
+            assert t.tags.is_empty()
+            assert t.postings[1u64].amount == .None
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_cost_variants_and_total_price" {
+    let src: str = """
+2026-03-01 * "Investments"
+  Assets:Stock  5 AAPL {}
+  Assets:Stock  5 AAPL {2026-03-01}
+  Assets:Stock  5 AAPL {2026-03-01, 180.00 USD}
+  Assets:Stock  5 AAPL {{900.00 USD, "batch-a"}}
+  Assets:Stock  5 AAPL {*}
+  Assets:FX     100 USD @@ 515.00 BRL
+  Assets:Cash
+"""
+    let file: BeancountFile = parse(src)?
+    match file.directives[0u64].content.clone() {
+        .Transaction(t) => {
+            assert t.postings.len() == 7u64
+            // {}
+            let c0: CostSpec = t.postings[0u64].cost.clone() ?? CostSpec { amount: .None, total_cost: true, date: .None, label: .None, merge: true }
+            assert c0.amount == .None && c0.date == .None && !c0.total_cost && !c0.merge
+            // {date}
+            let c1: CostSpec = t.postings[1u64].cost.clone() ?? c0.clone()
+            assert c1.date == .Some(Date.parse("2026-03-01")?) && c1.amount == .None
+            // {date, amount}
+            let c2: CostSpec = t.postings[2u64].cost.clone() ?? c0.clone()
+            assert c2.date == .Some(Date.parse("2026-03-01")?)
+            assert c2.amount == .Some(Amount { value: Decimal.parse("180.00")?, currency: "USD" })
+            // {{total, label}}
+            let c3: CostSpec = t.postings[3u64].cost.clone() ?? c0.clone()
+            assert c3.total_cost
+            assert c3.amount == .Some(Amount { value: Decimal.parse("900.00")?, currency: "USD" })
+            assert c3.label == .Some("batch-a")
+            // {*}
+            let c4: CostSpec = t.postings[4u64].cost.clone() ?? c0.clone()
+            assert c4.merge
+            // @@ total price
+            match t.postings[5u64].price.clone() {
+                .Some(pr) => {
+                    assert pr.kind == .Total
+                    assert pr.amount == Amount { value: Decimal.parse("515.00")?, currency: "BRL" }
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_pushtag_poptag_and_pushmeta_override" {
+    let src: str = """
+pushtag #foo
+pushtag #bar
+pushmeta region: "us"
+2026-05-27 * #baz #foo
+  region: "br"
+  Assets:Cash  10 USD
+  Income:Sales
+poptag #foo
+popmeta region:
+2026-05-28 *
+  Assets:Cash  5 USD
+  Income:Sales
+"""
+    let file: BeancountFile = parse(src)?
+    assert file.directives.len() == 2u64
+    // Directive 0 overrides pushmeta region -> "br" and deduplicates #foo
+    assert find_meta(file.directives[0u64].metadata, "region") == .Some(.StringVal("br"))
+    match file.directives[0u64].content.clone() {
+        .Transaction(t0) => {
+            assert t0.tags.len() == 3u64
+            assert t0.tags[0u64] == "foo"
+            assert t0.tags[1u64] == "bar"
+            assert t0.tags[2u64] == "baz"
+        },
+        _ => assert false,
+    }
+    // Directive 1 has only #bar and no metadata
+    assert file.directives[1u64].metadata.is_empty()
+    match file.directives[1u64].content.clone() {
+        .Transaction(t1) => {
+            assert t1.tags.len() == 1u64
+            assert t1.tags[0u64] == "bar"
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_tags_links_without_spaces_and_localized_accounts" {
+    let src: str = """
+2026-05-15 txn "Hello world!"^link-a#tag-1^link-b.2
+  Aktiva:MyBank:Checking  -45.00 USD
+  Ausgaben:Shopping
+"""
+    let file: BeancountFile = parse(src)?
+    match file.directives[0u64].content.clone() {
+        .Transaction(t) => {
+            assert t.narration == .Some("Hello world!")
+            assert t.tags.len() == 1u64 && t.tags[0u64] == "tag-1"
+            assert t.links.len() == 2u64
+            assert t.links[0u64] == "link-a"
+            assert t.links[1u64] == "link-b.2"
+            assert t.postings[0u64].account == "Aktiva:MyBank:Checking"
+            assert t.postings[1u64].account == "Ausgaben:Shopping"
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_beancount_parser_compat_comments_and_crlf" {
+    let src: str = "* Banking\r\n** Bank of America\r\n;; Comment\r\nHello World\r\n2026-01-01 open Assets:Cash USD\r\n"
+    // Strict mode rejects "Hello World"
+    assert (try parse(src)).is_err()
+    // Compat mode accepts it like upstream comments.beancount
+    let file: BeancountFile = parse_with_options(src, ParseOptions.beancount_parser_compat())?
+    assert file.directives.len() == 1u64
+}
+
+test "reject_upstream_invalid_inputs_and_report_line_numbers" {
+    let bad_inputs: Vec<str> = [
+        "2023-06-18 \"Hello\"",
+        "14-05-01 open Assets:Cash",
+        "2014-05-05 open Assets",
+        "2014-05-05 open Assets:hello",
+        "2014-5-01 open Assets:Cash",
+        "2014-05-1 open Assets:Cash",
+        "2014-00-01 open Assets:Cash",
+        "2014-13-01 open Assets:Cash",
+        "2014-05-00 open Assets:Cash",
+        "2014-05-32 open Assets:Cash",
+        "2014-05-15 open Assets::Cash",
+        "2014-05-01 open Assets:Cash 2014-05-01 open Assets:Cash",
+        "2014-05-01open Assets:Cash",
+        "2014-05-01 openAssets:Cash",
+        "2014-05-01 open",
+        "2014-05-01 close",
+        "2014-05-01 open oops",
+        "2014-05-01 open Assets:Checking usd",
+        "2014-05-01 open Assets:Checking Hello",
+        "2014-05-01 open Assets:Checking USD CHF",
+        "2014-05-01 open Assets:Checking 1SD",
+        "2014-05-01 open Assets:Checking US-",
+        "2014-05-01 open Assets:Checking -US",
+        "2023-05-15 commodity",
+        "option\"hello\" \"world\"",
+        "option \"hello\"\"world\"",
+        "option \"hello\"",
+        "2022-05-18 open Assets:Cash\ntitle: \"hello\"",
+        "2022-05-18 open Assets:Cash\n  Title: \"hello\"",
+        "2020-04-10 balance Assets:US:BofA:Checking",
+        "2020-12-09 event \"location\"",
+        "2022-08-26 price VHT 121.03USD",
+        "2023-05-15 * \"payee\"\"narration\"",
+        "2023-05-15 * \"hello\"\nAssets:Cash",
+        "2023-05-15 * \"test\"\n  Assets:Cash 10CHF",
+        "2023-05-15 * \"test\"\n  Assets:Cash 10..2 CHF",
+        "2023-05-15 * \"test\"\n  Assets:Cash - CHF",
+        "2023-05-19 *\n  Assets:Cash 1 CHF @2 EUR",
+        "2023-05-19 *\n  Assets:Cash 1 CHF@ 2 EUR",
+        "2023-05-19 *\n  Assets:Cash @ 2 EUR",
+        "2023-05-19 *\n  Assets:Cash {1 EUR}",
+        "2023-05-19 *\n  Assets:Cash 1 CHF {1 EUR,}",
+        "2023-05-19 *\n  Assets:Cash 1 CHF {, 2023-05-19}",
+        "2023-05-19 *\n  Assets:Cash 1 CHF {,}",
+        "pushtag#test",
+        "pushtag test",
+        "pushtag",
+        "poptag#test",
+        "poptag test",
+        "poptag",
+    ]
+    let i: u64 = 0u64
+    while i < bad_inputs.len() {
+        let s: str = bad_inputs[i].clone()
+        let r: Result<BeancountFile, BeancountError> = try parse(s)
+        assert r.is_err()
+        i += 1u64
+    }
+
+    // Exact line number diagnostic matching upstream error_should_contain_relevant_line_number
+    let multi: str = "2000-01-01 open Assets:AccountsReceivable:Michael  USD\n2000-01-01 open Liabilities:CreditCard:CapitalOne\n\n2014-10-05 * \"Costco\" \"Shopping for birthday\"\n  Liabilities:CreditCard:CapitalOne         -45.00    USD\n  Assets:AccountsReceivable:Michael\n\n2014-10-05 * oops\n\n2000-11-01 close Liabilities:CreditCard:CapitalOne"
+    match try parse(multi) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.line() == 8u64,
+    }
+}
+
+test "writer_canonical_round_trip_all_directives" {
+    let src: str = """
+option "title" "Round Trip \\"Test\\""
+option "operating_currency" "USD"
+plugin "beancount.plugins.auto_accounts" "cfg"
+include "sub/file.beancount"
+
+2026-01-01 commodity USD
+  name: "US Dollar"
+
+2026-01-01 open Assets:Bank:Checking USD,BRL "STRICT"
+
+2026-01-01 pad Assets:Bank:Checking Equity:Opening-Balances
+
+2026-01-02 balance Assets:Bank:Checking 5000.00 ~ 0.01 USD
+
+2026-01-10 * "Acme \\\\ \\"Corp\\"" "Monthly retainer" #saas ^inv-42
+  invoice: "INV-0042"
+  rate: 125.50
+  Assets:Bank:Checking  1255.00 USD
+    cleared: TRUE
+  Income:Consulting  -1255.00 USD
+
+2026-01-15 * "Broker" "Buy shares"
+  Assets:Broker  10 VTI {100.00 USD, 2026-01-15, "lot-a"} @ 102.00 USD
+  Assets:Bank:Checking  -1000.00 USD
+
+2026-01-20 price VTI 104.50 USD
+
+2026-01-21 event "location" "Brazil"
+
+2026-01-22 note Assets:Bank:Checking "Checked statement"
+
+2026-01-23 document Assets:Bank:Checking "2026-01.pdf"
+
+2026-01-24 query "q1" "SELECT * FROM entries"
+
+2026-01-25 custom "goal" Expenses:Travel 2000.00 USD 2026-12-31
+
+2026-12-31 close Assets:Broker
+"""
+    let file1: BeancountFile = parse(src)?
+    let formatted: str = format_file(file1)?
+    let file2: BeancountFile = parse(formatted)?
+
+    assert file1.options.len() == file2.options.len()
+    assert file1.plugins.len() == file2.plugins.len()
+    assert file1.includes.len() == file2.includes.len()
+    assert file1.directives.len() == file2.directives.len()
+
+    let i: u64 = 0u64
+    while i < file1.directives.len() {
+        assert file1.directives[i].date == file2.directives[i].date
+        assert file1.directives[i].content == file2.directives[i].content
+        assert file1.directives[i].metadata == file2.directives[i].metadata
+        i += 1u64
+    }
+    // Idempotence: formatting twice yields identical bytes!
+    let formatted2: str = format_file(file2)?
+    assert formatted == formatted2
+}
+
+test "parse_upstream_simple_beancount_with_localized_accounts" {
+    let src: str = """
+2000-01-01 open Assets:AccountsReceivable:Michael  USD
+2000-01-01 open Assets:MyBank:Checking             USD
+2000-01-01 open Assets:MyBank:Savings              USD
+2000-01-01 open Aktiva:MyBank:Checking             USD
+2000-01-01 open Liabilities:CreditCard:CapitalOne
+2000-01-01 open Income:AcmeCorp:Salary
+2000-01-01 open Expenses:Taxes:TY2014:Federal
+2000-01-01 open Expenses:Taxes:TY2014:SocSec
+2000-01-01 open Expenses:Taxes:TY2014:Medicare
+2000-01-01 open Expenses:Taxes:TY2014:StateNY
+2000-01-01 open Expenses:Taxes:TY2014:SDI
+2000-01-01 open Ausgaben:Taxes:TY2014:SDI
+
+2014-10-05 * "Costco" "Shopping for birthday"
+  Schulden:CreditCard:CapitalOne            -45.00    USD
+  Aktiva:AccountsReceivable:Michael          40.00    USD
+  Ausgaben:Shopping
+
+2014-10-05 * "Costco" "Shopping for birthday"
+  Liabilities:CreditCard:CapitalOne         -45.00    USD
+  Assets:AccountsReceivable:Michael          40.00    USD
+  Expenses:Shopping
+
+2014-03-19 * "Acme Corp" "Bi-monthly salary payment"
+  Assets:MyBank:Checking             3062.68 USD     ; Direct deposit
+  Income:AcmeCorp:Salary            -4615.38 USD     ; Gross salary
+  Expenses:Taxes:TY2014:Federal       920.53 USD     ; Federal taxes
+  Expenses:Taxes:TY2014:SocSec        286.15 USD     ; Social security
+  Expenses:Taxes:TY2014:Medicare       66.92 USD     ; Medicare
+  Expenses:Taxes:TY2014:StateNY       277.90 USD     ; New York taxes
+  Expenses:Taxes:TY2014:SDI             1.20 USD     ; Disability insurance
+
+2014-05-05 * "Transfer from Savings account"
+  Assets:MyBank:Checking            -400.00 USD
+  Assets:MyBank:Savings
+"""
+    let file: BeancountFile = parse(src)?
+    let open_count: u64 = 0u64
+    let txn_count: u64 = 0u64
+    let posting_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < file.directives.len() {
+        match file.directives[i].content.clone() {
+            .Open(_) => { open_count += 1u64 },
+            .Transaction(t) => {
+                txn_count += 1u64
+                posting_count += t.postings.len()
+            },
+            _ => {},
+        }
+        i += 1u64
+    }
+    assert open_count == 12u64
+    assert txn_count == 4u64
+    assert posting_count == 15u64
+    // And verify the entire upstream ledger balances!
+    let state: LedgerState = compute_balances(file)?
+    assert state.transactions_verified == 4u64
+    assert state.balance_of("Assets:MyBank:Checking", "USD") == Decimal.parse("2662.68")?
+    assert state.balance_of("Assets:MyBank:Savings", "USD") == Decimal.parse("400.00")?
+    assert state.balance_of("Expenses:Shopping", "USD") == Decimal.parse("5.00")?
+    assert state.balance_of("Ausgaben:Shopping", "USD") == Decimal.parse("5.00")?
+}
+
+test "parse_transaction_flags_payee_and_empty_narration" {
+    let src: str = """
+2026-01-01 *
+2026-01-02 ! "Pending"
+2026-01-03 ? "Review" ""
+2026-01-04 P "Pad entry"
+2026-01-05 txn "Plain"
+  * Assets:Cash  10 USD
+  ! Income:Misc  -10 USD
+"""
+    let file: BeancountFile = parse(src)?
+    assert file.directives.len() == 5u64
+    match file.directives[0u64].content.clone() {
+        .Transaction(t) => {
+            assert t.flag == .Some(42u8)
+            assert t.payee == .None && t.narration == .None
+        },
+        _ => assert false,
+    }
+    match file.directives[2u64].content.clone() {
+        .Transaction(t) => {
+            assert t.flag == .Some(63u8)
+            assert t.payee == .Some("Review")
+            assert t.narration == .Some("")
+        },
+        _ => assert false,
+    }
+    match file.directives[3u64].content.clone() {
+        .Transaction(t) => {
+            assert t.flag == .Some(80u8)
+            assert t.payee == .None && t.narration == .Some("Pad entry")
+        },
+        _ => assert false,
+    }
+    match file.directives[4u64].content.clone() {
+        .Transaction(t) => {
+            assert t.flag == .None
+            assert t.postings[0u64].flag == .Some(42u8)
+            assert t.postings[1u64].flag == .Some(33u8)
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_open_booking_only_and_custom_empty_values" {
+    let src: str = """
+2026-01-01 open Assets:Crypto "FIFO"
+2026-01-02 open Assets:Bonds "AVERAGE"
+2026-01-03 custom "marker"
+"""
+    let file: BeancountFile = parse(src)?
+    match file.directives[0u64].content.clone() {
+        .Open(o) => {
+            assert o.currencies.is_empty()
+            assert o.booking_method == .Some("FIFO")
+            assert booking_method_from_str("FIFO") == .Fifo
+            assert booking_method_from_str("LIFO") == .Lifo
+            assert booking_method_from_str("AVERAGE") == .Average
+            assert booking_method_from_str("NONE") == .NoneMethod
+        },
+        _ => assert false,
+    }
+    match file.directives[2u64].content.clone() {
+        .Custom(c) => {
+            assert c.type_name == "marker"
+            assert c.values.is_empty()
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_balance_and_price_with_arithmetic_expressions" {
+    let src: str = """
+2026-04-01 balance Assets:Vault  (1000 + 250) / 2 ~ 0.005 * 2 USD
+2026-04-02 price BTC  (60,000 + 5,000) * 1.02 USD
+"""
+    let file: BeancountFile = parse(src)?
+    match file.directives[0u64].content.clone() {
+        .Balance(b) => {
+            assert b.amount.value == Decimal.parse("625")?
+            assert b.tolerance == .Some(Decimal.parse("0.01")?)
+        },
+        _ => assert false,
+    }
+    match file.directives[1u64].content.clone() {
+        .Price(p) => {
+            assert p.currency == "BTC"
+            assert p.amount.value == Decimal.parse("66300")?
+            assert p.amount.currency == "USD"
+        },
+        _ => assert false,
+    }
+}
+
+test "writer_incremental_builder_api_and_escapes" {
+    let w: BeancountWriter = BeancountWriter.with_capacity(256u64)
+    w.write_option("title", "Builder \"Ledger\"")
+    w.write_plugin("beancount.plugins.auto_accounts", .None)
+    w.write_include("2026/jan.beancount")
+    w.write_pushtag("auto")
+    w.write_pushmeta("env", .StringVal("ci"))
+    w.write_directive(Directive {
+        date: Date.from_ymd(2026u16, 6u8, 1u8)?,
+        content: .Event(EventDir { name: "note", value: "path\\to\\\"file\"" }),
+        metadata: [],
+        line: 0u64,
+    })
+    w.write_popmeta("env")
+    w.write_poptag("auto")
+
+    let out: str = w.to_str()?
+    let reparsed: BeancountFile = parse(out)?
+    assert reparsed.option("title") == .Some("Builder \"Ledger\"")
+    assert reparsed.plugins.len() == 1u64
+    assert reparsed.includes.len() == 1u64
+    assert find_meta(reparsed.directives[0u64].metadata, "env") == .Some(.StringVal("ci"))
+    match reparsed.directives[0u64].content.clone() {
+        .Event(ev) => assert ev.value == "path\\to\\\"file\"",
+        _ => assert false,
+    }
+}

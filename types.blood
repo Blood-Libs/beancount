@@ -1,0 +1,715 @@
+/// Core Beancount v2/v3 data types: Gregorian-validated `Date`, account/currency
+/// validators, all 12 directives, top-level control directives, metadata values,
+/// postings, cost specs, price annotations, and streaming event views.
+namespace beancount
+
+// ---------------------------------------------------------------------------
+// Date (Gregorian calendar validation including leap years)
+// ---------------------------------------------------------------------------
+
+/// A validated Gregorian calendar date (`YYYY-MM-DD`).
+@derive(Copy, Eq)
+pub struct Date {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+}
+
+/// True iff `year` is a Gregorian leap year.
+@inline
+pub fn is_leap_year(year: u16) -> bool {
+    (year % 4u16 == 0u16) && (year % 100u16 != 0u16 || year % 400u16 == 0u16)
+}
+
+/// Number of days in `(year, month)` (`0` if `month` is outside `1..=12`).
+@inline
+pub fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+/// Construct a validated `Date`. Fails `InvalidDate` if out of Gregorian calendar bounds.
+pub fn Date.from_ymd(year: u16, month: u8, day: u8) -> Date fails { BeancountError } {
+    if year > 9999u16 || month < 1u8 || month > 12u8 {
+        fail BeancountError.InvalidDate { offset: 0u64, line: 0u64 }
+    }
+    let dim: u8 = days_in_month(year, month)
+    if day < 1u8 || day > dim {
+        fail BeancountError.InvalidDate { offset: 0u64, line: 0u64 }
+    }
+    Date { year: year, month: month, day: day }
+}
+
+/// Compare two dates chronologically.
+@inline
+pub fn Date.cmp(a: Date, b: Date) -> Ordering {
+    if a.year < b.year { return .Less }
+    if a.year > b.year { return .Greater }
+    if a.month < b.month { return .Less }
+    if a.month > b.month { return .Greater }
+    if a.day < b.day { return .Less }
+    if a.day > b.day { return .Greater }
+    .Equal
+}
+
+impl std.Ord for Date {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering { Date.cmp(a, b) }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+/// Format `Date` as `YYYY-MM-DD` into a 10-byte buffer (zero-allocation).
+pub fn Date.write_into(d: Date, mut out: [u8]) -> u64 fails { BeancountError } {
+    if out.len() < 10u64 {
+        fail BeancountError.BufferTooSmall { needed: 10u64, capacity: out.len() }
+    }
+    let y: u16 = d.year
+    out[0u64] = (48u16 + (y / 1000u16) % 10u16).to_u8()
+    out[1u64] = (48u16 + (y / 100u16) % 10u16).to_u8()
+    out[2u64] = (48u16 + (y / 10u16) % 10u16).to_u8()
+    out[3u64] = (48u16 + y % 10u16).to_u8()
+    out[4u64] = 45u8
+    out[5u64] = 48u8 + (d.month / 10u8)
+    out[6u64] = 48u8 + (d.month % 10u8)
+    out[7u64] = 45u8
+    out[8u64] = 48u8 + (d.day / 10u8)
+    out[9u64] = 48u8 + (d.day % 10u8)
+    10u64
+}
+
+/// Format `Date` as an owned `YYYY-MM-DD` string.
+pub fn Date.to_str(d: Date) -> str {
+    let buf: [u8; 10] = [0u8; 10]
+    let .Ok(_) = try d.write_into(mut buf) else { return "0000-00-00" }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let b: u8 = buf[i]
+        if b < 128u8 { s.push_byte(b) }
+        i += 1u64
+    }
+    s
+}
+
+impl std.Show for Date {
+    fn show(d: Self, mut s: str) {
+        let buf: [u8; 10] = [0u8; 10]
+        let .Ok(_) = try d.write_into(mut buf) else { return }
+        let i: u64 = 0u64
+        while i < 10u64 {
+            let b: u8 = buf[i]
+            if b < 128u8 { s.push_byte(b) }
+            i += 1u64
+        }
+    }
+}
+
+/// Parse a `YYYY-MM-DD` (or Beancount v3 `YYYY/MM/DD`) date starting at `pos`.
+pub fn parse_date_at(data: [u8], pos: u64, line: u64) -> (Date, u64) fails { BeancountError } {
+    if pos + 10u64 > data.len() {
+        fail BeancountError.InvalidDate { offset: pos, line: line }
+    }
+    let sep1: u8 = data[pos + 4u64]
+    let sep2: u8 = data[pos + 7u64]
+    if sep1 != sep2 || (sep1 != 45u8 && sep1 != 47u8) {
+        fail BeancountError.InvalidDate { offset: pos, line: line }
+    }
+    let y0: u8 = data[pos]
+    let y1: u8 = data[pos + 1u64]
+    let y2: u8 = data[pos + 2u64]
+    let y3: u8 = data[pos + 3u64]
+    let m0: u8 = data[pos + 5u64]
+    let m1: u8 = data[pos + 6u64]
+    let d0: u8 = data[pos + 8u64]
+    let d1: u8 = data[pos + 9u64]
+    if !is_digit(y0) || !is_digit(y1) || !is_digit(y2) || !is_digit(y3)
+        || !is_digit(m0) || !is_digit(m1) || !is_digit(d0) || !is_digit(d1)
+    {
+        fail BeancountError.InvalidDate { offset: pos, line: line }
+    }
+    let year: u16 = (y0 - 48u8).to_u16() * 1000u16
+        + (y1 - 48u8).to_u16() * 100u16
+        + (y2 - 48u8).to_u16() * 10u16
+        + (y3 - 48u8).to_u16()
+    let month: u8 = (m0 - 48u8) * 10u8 + (m1 - 48u8)
+    let day: u8 = (d0 - 48u8) * 10u8 + (d1 - 48u8)
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > days_in_month(year, month) {
+        fail BeancountError.InvalidDate { offset: pos, line: line }
+    }
+    (Date { year: year, month: month, day: day }, pos + 10u64)
+}
+
+/// Parse a standalone date string (`YYYY-MM-DD` or `YYYY/MM/DD`).
+pub fn Date.parse(s: str) -> Date fails { BeancountError } {
+    let data: [u8] = s
+    if data.len() != 10u64 {
+        fail BeancountError.InvalidDate { offset: 0u64, line: 1u64 }
+    }
+    let (d, _): (Date, u64) = parse_date_at(data, 0u64, 1u64)?
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Account, Currency & Booking Classification
+// ---------------------------------------------------------------------------
+
+/// Standard Beancount root account categories.
+@derive(Copy, Eq, Show)
+pub enum AccountType {
+    Assets,
+    Liabilities,
+    Equity,
+    Income,
+    Expenses,
+    Custom,
+}
+
+/// Classify a Beancount account name by its root segment (`Assets`, `Liabilities`,
+/// `Equity`, `Income`, `Expenses`, or `Custom` for localized roots like `Aktiva`).
+pub fn account_type_of(account: str) -> AccountType {
+    let b: [u8] = account
+    let colon: u64 = 0u64
+    let n: u64 = b.len()
+    while colon < n && b[colon] != 58u8 {
+        colon += 1u64
+    }
+    let root: [u8] = b[0u64..colon]
+    if bytes_eq(root, b"Assets") { return .Assets }
+    if bytes_eq(root, b"Liabilities") { return .Liabilities }
+    if bytes_eq(root, b"Equity") { return .Equity }
+    if bytes_eq(root, b"Income") { return .Income }
+    if bytes_eq(root, b"Expenses") { return .Expenses }
+    .Custom
+}
+
+/// Booking method attached to an `open` directive.
+@derive(Copy, Eq, Show)
+pub enum BookingMethod {
+    Strict,
+    StrictWithSize,
+    Fifo,
+    Lifo,
+    Hifo,
+    Average,
+    NoneMethod,
+    Custom,
+}
+
+/// Classify a booking method string (`STRICT`, `FIFO`, `LIFO`, `AVERAGE`, `NONE`, etc.).
+pub fn booking_method_from_str(s: str) -> BookingMethod {
+    let b: [u8] = s
+    if bytes_eq(b, b"STRICT") { return .Strict }
+    if bytes_eq(b, b"STRICT_WITH_SIZE") { return .StrictWithSize }
+    if bytes_eq(b, b"FIFO") { return .Fifo }
+    if bytes_eq(b, b"LIFO") { return .Lifo }
+    if bytes_eq(b, b"HIFO") { return .Hifo }
+    if bytes_eq(b, b"AVERAGE") { return .Average }
+    if bytes_eq(b, b"NONE") { return .NoneMethod }
+    .Custom
+}
+
+/// Posting price annotation mode: `@` (per-unit) vs `@@` (total).
+@derive(Copy, Eq, Show)
+pub enum PriceKind {
+    Unit,
+    Total,
+}
+
+/// Validate a complete Beancount account name (`Root:Sub[:Sub]*`).
+pub fn is_valid_account(s: str) -> bool {
+    let data: [u8] = s
+    let n: u64 = data.len()
+    if n < 3u64 {
+        return false
+    }
+    match try scan_account_at(data, 0u64, 1u64) {
+        .Ok((sp, end)) => !sp.is_empty() && end == n,
+        .Err(_) => false,
+    }
+}
+
+/// Validate a complete Beancount currency/commodity symbol (`USD`, `BRL`, `VTI`, `/SYM`, etc.).
+pub fn is_valid_currency(s: str) -> bool {
+    let data: [u8] = s
+    let n: u64 = data.len()
+    if n == 0u64 || n > 24u64 {
+        return false
+    }
+    match try scan_currency_at(data, 0u64, 1u64) {
+        .Ok((sp, end)) => !sp.is_empty() && end == n,
+        .Err(_) => false,
+    }
+}
+
+/// Scan a Beancount account name starting at `pos` (`Segment(:Segment)+`).
+/// Each segment begins with an uppercase ASCII letter or digit (or UTF-8 lead byte >= 0x80),
+/// followed by alphanumeric or `-`.
+pub fn scan_account_at(data: [u8], pos: u64, line: u64) -> (Span, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !(is_upper(data[p]) || is_digit(data[p]) || data[p] >= 128u8) {
+        fail BeancountError.InvalidAccount { offset: pos, line: line }
+    }
+    p += 1u64
+    while p < n && (is_alnum(data[p]) || data[p] == 45u8 || data[p] >= 128u8) {
+        p += 1u64
+    }
+    let segments: u64 = 1u64
+    while p < n && data[p] == 58u8 {
+        p += 1u64
+        if p >= n || !(is_upper(data[p]) || is_digit(data[p]) || data[p] >= 128u8) {
+            fail BeancountError.InvalidAccount { offset: p, line: line }
+        }
+        p += 1u64
+        while p < n && (is_alnum(data[p]) || data[p] == 45u8 || data[p] >= 128u8) {
+            p += 1u64
+        }
+        segments += 1u64
+    }
+    if segments < 2u64 {
+        fail BeancountError.InvalidAccount { offset: pos, line: line }
+    }
+    (Span.new(pos, p), p)
+}
+
+/// Scan a Beancount currency / commodity symbol starting at `pos`.
+/// Accepts standard uppercase symbols (`[A-Z][A-Z0-9'._-]*[A-Z0-9]` or `[A-Z]`)
+/// as well as Beancount v3 `/SYM` futures/commodity notation (`/[A-Z0-9][A-Z0-9'._-]*`).
+pub fn scan_currency_at(data: [u8], pos: u64, line: u64) -> (Span, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n {
+        fail BeancountError.InvalidCurrency { offset: pos, line: line }
+    }
+    let first: u8 = data[p]
+    if first == 47u8 {
+        // Beancount v3 `/SYM` commodity
+        p += 1u64
+        if p >= n || !(is_upper(data[p]) || is_digit(data[p])) {
+            fail BeancountError.InvalidCurrency { offset: pos, line: line }
+        }
+        p += 1u64
+        while p < n {
+            let b: u8 = data[p]
+            if is_upper(b) || is_digit(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 39u8 {
+                p += 1u64
+            } else {
+                break
+            }
+        }
+    } else if is_upper(first) {
+        p += 1u64
+        while p < n {
+            let b: u8 = data[p]
+            if is_upper(b) || is_digit(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 39u8 {
+                p += 1u64
+            } else {
+                break
+            }
+        }
+    } else {
+        fail BeancountError.InvalidCurrency { offset: pos, line: line }
+    }
+    // Check that it's not actually an account (followed by `:`) and ends with uppercase or digit
+    let last: u8 = data[p - 1u64]
+    if !(is_upper(last) || is_digit(last)) {
+        fail BeancountError.InvalidCurrency { offset: pos, line: line }
+    }
+    // Also reject immediately trailing lowercase letters (like `Hello` parsed as `H`)
+    if p < n && is_lower(data[p]) {
+        fail BeancountError.InvalidCurrency { offset: pos, line: line }
+    }
+    let len: u64 = p - pos
+    if len > 24u64 {
+        fail BeancountError.InvalidCurrency { offset: pos, line: line }
+    }
+    (Span.new(pos, p), p)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming View Types
+// ---------------------------------------------------------------------------
+
+/// Borrowed metadata value emitted by `BeancountStreamIter` with 0 heap allocations.
+@derive(Copy, Eq, Show)
+pub enum MetaValueView {
+    /// Quoted string (raw inner span excluding outer `"`).
+    StringVal { raw: Span },
+    /// Hierarchical account name (`Assets:Cash`).
+    AccountVal { name: Span },
+    /// Currency / commodity symbol (`USD`).
+    CurrencyVal { symbol: Span },
+    /// Gregorian date (`2026-01-15`).
+    DateVal { date: Date },
+    /// Tag (`#trip` -> span `trip`).
+    TagVal { name: Span },
+    /// Boolean (`TRUE` / `FALSE`).
+    BoolVal { value: bool },
+    /// Exact evaluated decimal number or arithmetic expression.
+    NumberVal { value: Decimal },
+    /// Exact amount (`100.00 USD`).
+    AmountVal { value: Decimal, currency: Span },
+}
+
+/// Zero-allocation streaming events emitted by `BeancountStreamIter.next()`.
+@derive(Copy, Eq, Show)
+pub enum StreamEvent {
+    /// `option "name" "value"`
+    OptionDir { name: Span, value: Span, line: u64 },
+    /// `plugin "name" ["config"]`
+    Plugin { name: Span, has_config: bool, config: Span, line: u64 },
+    /// `include "path"`
+    Include { path: Span, line: u64 },
+    /// `pushtag #tag`
+    PushTag { tag: Span, line: u64 },
+    /// `poptag #tag`
+    PopTag { tag: Span, line: u64 },
+    /// `pushmeta key: value`
+    PushMeta { key: Span, value: MetaValueView, line: u64 },
+    /// `popmeta key:`
+    PopMeta { key: Span, line: u64 },
+    /// `YYYY-MM-DD (*|!|txn) ["payee"] ["narration"] [#tags] [^links]`
+    Transaction {
+        date: Date,
+        has_flag: bool,
+        flag: u8,
+        has_payee: bool,
+        payee: Span,
+        has_narration: bool,
+        narration: Span,
+        tags_links: Span,
+        line: u64,
+    },
+    /// Indented posting line under a `Transaction`
+    Posting {
+        has_flag: bool,
+        flag: u8,
+        account: Span,
+        has_amount: bool,
+        amount: Decimal,
+        currency: Span,
+        line: u64,
+    },
+    /// Cost specification `{...}` or `{{...}}` attached to the preceding `Posting`
+    PostingCost {
+        has_amount: bool,
+        amount: Decimal,
+        currency: Span,
+        total_cost: bool,
+        has_date: bool,
+        date: Date,
+        has_label: bool,
+        label: Span,
+        merge: bool,
+        line: u64,
+    },
+    /// Price annotation `@ ...` or `@@ ...` attached to the preceding `Posting`
+    PostingPrice {
+        kind: PriceKind,
+        amount: Decimal,
+        currency: Span,
+        line: u64,
+    },
+    /// Indented `key: value` metadata attached to the preceding directive or posting
+    Metadata {
+        key: Span,
+        value: MetaValueView,
+        is_posting: bool,
+        line: u64,
+    },
+    /// `YYYY-MM-DD open Account [CUR1, CUR2] ["BOOKING"]`
+    Open {
+        date: Date,
+        account: Span,
+        currencies: Span,
+        has_booking: bool,
+        booking: Span,
+        line: u64,
+    },
+    /// `YYYY-MM-DD close Account`
+    Close { date: Date, account: Span, line: u64 },
+    /// `YYYY-MM-DD commodity CUR`
+    Commodity { date: Date, currency: Span, line: u64 },
+    /// `YYYY-MM-DD balance Account AMOUNT [~ TOL] CUR`
+    Balance {
+        date: Date,
+        account: Span,
+        amount: Decimal,
+        currency: Span,
+        has_tolerance: bool,
+        tolerance: Decimal,
+        line: u64,
+    },
+    /// `YYYY-MM-DD pad Account SourceAccount`
+    Pad { date: Date, account: Span, source_account: Span, line: u64 },
+    /// `YYYY-MM-DD price CUR AMOUNT PRICE_CUR`
+    Price {
+        date: Date,
+        currency: Span,
+        amount: Decimal,
+        amount_currency: Span,
+        line: u64,
+    },
+    /// `YYYY-MM-DD event "name" "value"`
+    Event { date: Date, name: Span, value: Span, line: u64 },
+    /// `YYYY-MM-DD note Account "comment"`
+    Note { date: Date, account: Span, comment: Span, line: u64 },
+    /// `YYYY-MM-DD document Account "path"`
+    Document { date: Date, account: Span, path: Span, line: u64 },
+    /// `YYYY-MM-DD query "name" "sql"`
+    Query { date: Date, name: Span, sql: Span, line: u64 },
+    /// `YYYY-MM-DD custom "type_name" [values...]`
+    Custom { date: Date, type_name: Span, values: Span, line: u64 },
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Owned AST Types
+// ---------------------------------------------------------------------------
+
+/// Owned monetary amount (`value` + `currency`).
+@derive(Eq, Show)
+pub struct Amount {
+    pub value: Decimal,
+    pub currency: str,
+}
+
+/// Owned cost specification attached to a posting (`{...}` or `{{...}}`).
+@derive(Eq, Show)
+pub struct CostSpec {
+    pub amount: Option<Amount>,
+    pub total_cost: bool,
+    pub date: Option<Date>,
+    pub label: Option<str>,
+    pub merge: bool,
+}
+
+/// Owned price annotation attached to a posting (`@` or `@@`).
+@derive(Eq, Show)
+pub struct PriceAnnotation {
+    pub kind: PriceKind,
+    pub amount: Amount,
+}
+
+/// Owned metadata value supporting all Beancount v2/v3 metadata types.
+@derive(Eq, Show)
+pub enum MetaValue {
+    StringVal(str),
+    AccountVal(str),
+    CurrencyVal(str),
+    DateVal(Date),
+    TagVal(str),
+    BoolVal(bool),
+    NumberVal(Decimal),
+    AmountVal(Amount),
+}
+
+/// Owned `key: value` metadata entry.
+@derive(Eq, Show)
+pub struct MetaEntry {
+    pub key: str,
+    pub value: MetaValue,
+}
+
+/// Owned transaction posting.
+@derive(Eq, Show)
+pub struct Posting {
+    pub flag: Option<u8>,
+    pub account: str,
+    pub amount: Option<Amount>,
+    pub cost: Option<CostSpec>,
+    pub price: Option<PriceAnnotation>,
+    pub metadata: Vec<MetaEntry>,
+    pub line: u64,
+}
+
+/// Owned `Transaction` directive body.
+@derive(Eq, Show)
+pub struct Transaction {
+    pub flag: Option<u8>,
+    pub payee: Option<str>,
+    pub narration: Option<str>,
+    pub tags: Vec<str>,
+    pub links: Vec<str>,
+    pub postings: Vec<Posting>,
+}
+
+/// Owned `Open` directive body.
+@derive(Eq, Show)
+pub struct OpenDir {
+    pub account: str,
+    pub currencies: Vec<str>,
+    pub booking_method: Option<str>,
+}
+
+/// Owned `Close` directive body.
+@derive(Eq, Show)
+pub struct CloseDir {
+    pub account: str,
+}
+
+/// Owned `Commodity` directive body.
+@derive(Eq, Show)
+pub struct CommodityDir {
+    pub currency: str,
+}
+
+/// Owned `Balance` assertion directive body.
+@derive(Eq, Show)
+pub struct BalanceDir {
+    pub account: str,
+    pub amount: Amount,
+    pub tolerance: Option<Decimal>,
+}
+
+/// Owned `Pad` directive body.
+@derive(Eq, Show)
+pub struct PadDir {
+    pub account: str,
+    pub source_account: str,
+}
+
+/// Owned `Price` directive body.
+@derive(Eq, Show)
+pub struct PriceDir {
+    pub currency: str,
+    pub amount: Amount,
+}
+
+/// Owned `Event` directive body.
+@derive(Eq, Show)
+pub struct EventDir {
+    pub name: str,
+    pub value: str,
+}
+
+/// Owned `Note` directive body.
+@derive(Eq, Show)
+pub struct NoteDir {
+    pub account: str,
+    pub comment: str,
+}
+
+/// Owned `Document` directive body.
+@derive(Eq, Show)
+pub struct DocumentDir {
+    pub account: str,
+    pub path: str,
+}
+
+/// Owned `Query` directive body.
+@derive(Eq, Show)
+pub struct QueryDir {
+    pub name: str,
+    pub sql: str,
+}
+
+/// Owned `Custom` directive body.
+@derive(Eq, Show)
+pub struct CustomDir {
+    pub type_name: str,
+    pub values: Vec<MetaValue>,
+}
+
+/// Tagged union of all 12 Beancount directive payloads.
+@derive(Eq, Show)
+pub enum DirectiveContent {
+    Transaction(Transaction),
+    Open(OpenDir),
+    Close(CloseDir),
+    Commodity(CommodityDir),
+    Balance(BalanceDir),
+    Pad(PadDir),
+    Price(PriceDir),
+    Event(EventDir),
+    Note(NoteDir),
+    Document(DocumentDir),
+    Query(QueryDir),
+    Custom(CustomDir),
+}
+
+/// A dated Beancount directive with its metadata and 1-based line number.
+@derive(Eq, Show)
+pub struct Directive {
+    pub date: Date,
+    pub content: DirectiveContent,
+    pub metadata: Vec<MetaEntry>,
+    pub line: u64,
+}
+
+/// Top-level `option "name" "value"` entry.
+@derive(Eq, Show)
+pub struct BeanOption {
+    pub name: str,
+    pub value: str,
+    pub line: u64,
+}
+
+/// Top-level `plugin "name" ["config"]` entry.
+@derive(Eq, Show)
+pub struct BeanPlugin {
+    pub name: str,
+    pub config: Option<str>,
+    pub line: u64,
+}
+
+/// Top-level `include "path"` entry.
+@derive(Eq, Show)
+pub struct BeanInclude {
+    pub path: str,
+    pub line: u64,
+}
+
+/// Parsed Beancount ledger file.
+@derive(Eq, Show)
+pub struct BeancountFile {
+    pub options: Vec<BeanOption>,
+    pub plugins: Vec<BeanPlugin>,
+    pub includes: Vec<BeanInclude>,
+    pub directives: Vec<Directive>,
+}
+
+/// Construct an empty `BeancountFile`.
+pub fn BeancountFile.new() -> BeancountFile {
+    BeancountFile {
+        options: [],
+        plugins: [],
+        includes: [],
+        directives: [],
+    }
+}
+
+/// Look up the first option matching `key` (matching `beancount_parser::BeancountFile::option`).
+pub fn BeancountFile.option(file: BeancountFile, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = file.options.len()
+    while i < n {
+        if file.options.get_view(i) is .Some(opt) {
+            if opt.name == key {
+                return .Some(opt.value.clone())
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up a metadata entry value by key in a `Vec<MetaEntry>`.
+pub fn find_meta(entries: Vec<MetaEntry>, key: str) -> Option<MetaValue> {
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        if entries.get_view(i) is .Some(e) {
+            if e.key == key {
+                return .Some(e.value.clone())
+            }
+        }
+        i += 1u64
+    }
+    .None
+}

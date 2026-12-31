@@ -1,0 +1,417 @@
+/// Canonical Beancount v2/v3 formatter and writer (`BeancountWriter`).
+/// Emits clean, deterministic Beancount text that round-trips cleanly through
+/// both `beancount.parse` and upstream Rust `beancount-parser 2.6.0`.
+namespace beancount
+
+/// Incremental canonical Beancount text formatter.
+pub struct BeancountWriter {
+    priv buf: std.bytes.Bytes,
+}
+
+/// Create an empty `BeancountWriter`.
+pub fn BeancountWriter.new() -> BeancountWriter {
+    BeancountWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `BeancountWriter` with preallocated byte capacity.
+pub fn BeancountWriter.with_capacity(cap: u64) -> BeancountWriter {
+    BeancountWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Borrow the written UTF-8 bytes.
+pub fn BeancountWriter.as_bytes(w: BeancountWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+/// Convert the written buffer into an owned UTF-8 `str`.
+pub fn BeancountWriter.to_str(w: BeancountWriter) -> str fails { BeancountError } {
+    w.buf.to_str() catch {
+        std.Malformed { at } => fail BeancountError.InvalidUtf8 { offset: at },
+    }
+}
+
+/// Format an entire `BeancountFile` into a canonical Beancount string.
+pub fn format_file(file: BeancountFile) -> str fails { BeancountError } {
+    let w: BeancountWriter = BeancountWriter.new()
+    w.write_file(file)
+    w.to_str()?
+}
+
+priv fn BeancountWriter.push_quoted(mut w: BeancountWriter, s: str) {
+    w.buf.push_byte(34u8)
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 34u8 {
+            w.buf.push_byte(92u8)
+            w.buf.push_byte(34u8)
+        } else if b == 92u8 {
+            w.buf.push_byte(92u8)
+            w.buf.push_byte(92u8)
+        } else {
+            w.buf.push_byte(b)
+        }
+        i += 1u64
+    }
+    w.buf.push_byte(34u8)
+}
+
+priv fn BeancountWriter.push_date(mut w: BeancountWriter, d: Date) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let .Ok(_) = try d.write_into(mut tmp) else { return }
+    w.buf.push_bytes(tmp)
+}
+
+priv fn BeancountWriter.push_decimal(mut w: BeancountWriter, d: Decimal) {
+    let tmp: [u8; 36] = [0u8; 36]
+    let .Ok(n) = try d.write_into(mut tmp) else { return }
+    w.buf.push_bytes(tmp[0u64..n])
+}
+
+priv fn BeancountWriter.push_amount(mut w: BeancountWriter, a: Amount) {
+    w.push_decimal(a.value)
+    w.buf.push_byte(32u8)
+    w.buf.push_str(a.currency)
+}
+
+priv fn BeancountWriter.push_meta_value(mut w: BeancountWriter, v: MetaValue) {
+    match v {
+        .StringVal(s) => w.push_quoted(s),
+        .AccountVal(a) => w.buf.push_str(a),
+        .CurrencyVal(c) => w.buf.push_str(c),
+        .DateVal(d) => w.push_date(d),
+        .TagVal(t) => {
+            w.buf.push_byte(35u8)
+            w.buf.push_str(t)
+        },
+        .BoolVal(b) => {
+            if b { w.buf.push_str("TRUE") } else { w.buf.push_str("FALSE") }
+        },
+        .NumberVal(n) => w.push_decimal(n),
+        .AmountVal(a) => w.push_amount(a),
+    }
+}
+
+priv fn BeancountWriter.push_metadata_list(mut w: BeancountWriter, entries: Vec<MetaEntry>, indent: str) {
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        if entries.get_view(i) is .Some(e) {
+            w.buf.push_str(indent)
+            w.buf.push_str(e.key)
+            w.buf.push_str(": ")
+            w.push_meta_value(e.value.clone())
+            w.buf.push_byte(10u8)
+        }
+        i += 1u64
+    }
+}
+
+/// Write an `option "name" "value"` line.
+pub fn BeancountWriter.write_option(mut w: BeancountWriter, name: str, value: str) {
+    w.buf.push_str("option ")
+    w.push_quoted(name)
+    w.buf.push_byte(32u8)
+    w.push_quoted(value)
+    w.buf.push_byte(10u8)
+}
+
+/// Write a `plugin "name" ["config"]` line.
+pub fn BeancountWriter.write_plugin(mut w: BeancountWriter, name: str, config: Option<str>) {
+    w.buf.push_str("plugin ")
+    w.push_quoted(name)
+    if config is .Some(c) {
+        w.buf.push_byte(32u8)
+        w.push_quoted(c)
+    }
+    w.buf.push_byte(10u8)
+}
+
+/// Write an `include "path"` line.
+pub fn BeancountWriter.write_include(mut w: BeancountWriter, path: str) {
+    w.buf.push_str("include ")
+    w.push_quoted(path)
+    w.buf.push_byte(10u8)
+}
+
+/// Write a `pushtag #tag` line.
+pub fn BeancountWriter.write_pushtag(mut w: BeancountWriter, tag: str) {
+    w.buf.push_str("pushtag #")
+    w.buf.push_str(tag)
+    w.buf.push_byte(10u8)
+}
+
+/// Write a `poptag #tag` line.
+pub fn BeancountWriter.write_poptag(mut w: BeancountWriter, tag: str) {
+    w.buf.push_str("poptag #")
+    w.buf.push_str(tag)
+    w.buf.push_byte(10u8)
+}
+
+/// Write a `pushmeta key: value` line.
+pub fn BeancountWriter.write_pushmeta(mut w: BeancountWriter, key: str, value: MetaValue) {
+    w.buf.push_str("pushmeta ")
+    w.buf.push_str(key)
+    w.buf.push_str(": ")
+    w.push_meta_value(value)
+    w.buf.push_byte(10u8)
+}
+
+/// Write a `popmeta key:` line.
+pub fn BeancountWriter.write_popmeta(mut w: BeancountWriter, key: str) {
+    w.buf.push_str("popmeta ")
+    w.buf.push_str(key)
+    w.buf.push_str(":\n")
+}
+
+/// Write a single dated `Directive` (including metadata and transaction postings).
+pub fn BeancountWriter.write_directive(mut w: BeancountWriter, d: Directive) {
+    w.push_date(d.date)
+    w.buf.push_byte(32u8)
+    match d.content.clone() {
+        .Transaction(txn) => {
+            match txn.flag {
+                .Some(f) => w.buf.push_byte(f),
+                .None => w.buf.push_str("txn"),
+            }
+            if txn.payee is .Some(payee) {
+                w.buf.push_byte(32u8)
+                w.push_quoted(payee)
+                w.buf.push_byte(32u8)
+                match txn.narration {
+                    .Some(narr) => w.push_quoted(narr),
+                    .None => w.push_quoted(""),
+                }
+            } else if txn.narration is .Some(narr) {
+                w.buf.push_byte(32u8)
+                w.push_quoted(narr)
+            }
+            let ti: u64 = 0u64
+            while ti < txn.tags.len() {
+                if txn.tags.get_view(ti) is .Some(t) {
+                    w.buf.push_str(" #")
+                    w.buf.push_str(t)
+                }
+                ti += 1u64
+            }
+            let li: u64 = 0u64
+            while li < txn.links.len() {
+                if txn.links.get_view(li) is .Some(l) {
+                    w.buf.push_str(" ^")
+                    w.buf.push_str(l)
+                }
+                li += 1u64
+            }
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+            let pi: u64 = 0u64
+            while pi < txn.postings.len() {
+                if txn.postings.get_view(pi) is .Some(p) {
+                    w.buf.push_str("  ")
+                    if p.flag is .Some(pf) {
+                        w.buf.push_byte(pf)
+                        w.buf.push_byte(32u8)
+                    }
+                    w.buf.push_str(p.account)
+                    if p.amount is .Some(amt) {
+                        w.buf.push_str("  ")
+                        w.push_amount(amt)
+                        if p.cost is .Some(cs) {
+                            w.buf.push_byte(32u8)
+                            if cs.total_cost {
+                                w.buf.push_str("{{")
+                            } else {
+                                w.buf.push_byte(123u8)
+                            }
+                            let first_item: bool = true
+                            if cs.amount is .Some(ca) {
+                                w.push_amount(ca)
+                                first_item = false
+                            }
+                            if cs.date is .Some(cd) {
+                                if !first_item { w.buf.push_str(", ") }
+                                w.push_date(cd)
+                                first_item = false
+                            }
+                            if cs.label is .Some(cl) {
+                                if !first_item { w.buf.push_str(", ") }
+                                w.push_quoted(cl)
+                                first_item = false
+                            }
+                            if cs.merge {
+                                if !first_item { w.buf.push_str(", ") }
+                                w.buf.push_byte(42u8)
+                            }
+                            if cs.total_cost {
+                                w.buf.push_str("}}")
+                            } else {
+                                w.buf.push_byte(125u8)
+                            }
+                        }
+                        if p.price is .Some(pr) {
+                            match pr.kind {
+                                .Unit => w.buf.push_str(" @ "),
+                                .Total => w.buf.push_str(" @@ "),
+                            }
+                            w.push_amount(pr.amount)
+                        }
+                    }
+                    w.buf.push_byte(10u8)
+                    w.push_metadata_list(p.metadata, "    ")
+                }
+                pi += 1u64
+            }
+        },
+        .Open(o) => {
+            w.buf.push_str("open ")
+            w.buf.push_str(o.account)
+            if !o.currencies.is_empty() {
+                w.buf.push_byte(32u8)
+                let ci: u64 = 0u64
+                while ci < o.currencies.len() {
+                    if ci > 0u64 { w.buf.push_byte(44u8) }
+                    if o.currencies.get_view(ci) is .Some(c) {
+                        w.buf.push_str(c)
+                    }
+                    ci += 1u64
+                }
+            }
+            if o.booking_method is .Some(bm) {
+                w.buf.push_byte(32u8)
+                w.push_quoted(bm)
+            }
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Close(c) => {
+            w.buf.push_str("close ")
+            w.buf.push_str(c.account)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Commodity(c) => {
+            w.buf.push_str("commodity ")
+            w.buf.push_str(c.currency)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Balance(b) => {
+            w.buf.push_str("balance ")
+            w.buf.push_str(b.account)
+            w.buf.push_byte(32u8)
+            w.push_decimal(b.amount.value)
+            if b.tolerance is .Some(t) {
+                w.buf.push_str(" ~ ")
+                w.push_decimal(t)
+            }
+            w.buf.push_byte(32u8)
+            w.buf.push_str(b.amount.currency)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Pad(p) => {
+            w.buf.push_str("pad ")
+            w.buf.push_str(p.account)
+            w.buf.push_byte(32u8)
+            w.buf.push_str(p.source_account)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Price(p) => {
+            w.buf.push_str("price ")
+            w.buf.push_str(p.currency)
+            w.buf.push_byte(32u8)
+            w.push_amount(p.amount)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Event(e) => {
+            w.buf.push_str("event ")
+            w.push_quoted(e.name)
+            w.buf.push_byte(32u8)
+            w.push_quoted(e.value)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Note(n) => {
+            w.buf.push_str("note ")
+            w.buf.push_str(n.account)
+            w.buf.push_byte(32u8)
+            w.push_quoted(n.comment)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Document(doc) => {
+            w.buf.push_str("document ")
+            w.buf.push_str(doc.account)
+            w.buf.push_byte(32u8)
+            w.push_quoted(doc.path)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Query(q) => {
+            w.buf.push_str("query ")
+            w.push_quoted(q.name)
+            w.buf.push_byte(32u8)
+            w.push_quoted(q.sql)
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+        .Custom(c) => {
+            w.buf.push_str("custom ")
+            w.push_quoted(c.type_name)
+            let vi: u64 = 0u64
+            while vi < c.values.len() {
+                w.buf.push_byte(32u8)
+                if c.values.get_view(vi) is .Some(v) {
+                    w.push_meta_value(v.clone())
+                }
+                vi += 1u64
+            }
+            w.buf.push_byte(10u8)
+            w.push_metadata_list(d.metadata, "  ")
+        },
+    }
+}
+
+/// Write an entire `BeancountFile` (options, plugins, includes, directives).
+pub fn BeancountWriter.write_file(mut w: BeancountWriter, file: BeancountFile) {
+    let i: u64 = 0u64
+    while i < file.options.len() {
+        if file.options.get_view(i) is .Some(o) {
+            w.write_option(o.name, o.value)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < file.plugins.len() {
+        if file.plugins.get_view(i) is .Some(p) {
+            w.write_plugin(p.name, p.config.clone())
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < file.includes.len() {
+        if file.includes.get_view(i) is .Some(inc) {
+            w.write_include(inc.path)
+        }
+        i += 1u64
+    }
+    if (!file.options.is_empty() || !file.plugins.is_empty() || !file.includes.is_empty())
+        && !file.directives.is_empty()
+    {
+        w.buf.push_byte(10u8)
+    }
+    i = 0u64
+    while i < file.directives.len() {
+        if file.directives.get_view(i) is .Some(d) {
+            w.write_directive(d.clone())
+            if i + 1u64 < file.directives.len() {
+                w.buf.push_byte(10u8)
+            }
+        }
+        i += 1u64
+    }
+}

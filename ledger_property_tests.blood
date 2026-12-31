@@ -1,0 +1,562 @@
+/// Double-entry accounting ledger engine tests, `@budget(max_heap_allocs: 0)`
+/// zero-allocation streaming proofs, `std.Tape` property tests, and zero-trap fuzz tests.
+namespace beancount
+
+// ---------------------------------------------------------------------------
+// 1. Double-Entry Ledger Engine Tests
+// ---------------------------------------------------------------------------
+
+test "ledger_double_entry_elision_cost_price_and_balances" {
+    let src: str = """
+2026-01-01 open Assets:Bank:Checking USD
+2026-01-01 open Assets:Brokerage VTI, USD
+2026-01-01 open Assets:Wallet BRL
+2026-01-01 open Equity:Opening-Balances
+2026-01-01 open Income:Salary
+2026-01-01 open Expenses:Food
+
+2026-01-01 pad Assets:Bank:Checking Equity:Opening-Balances
+2026-01-02 balance Assets:Bank:Checking 5,000.00 USD
+
+2026-01-05 * "Employer" "January salary"
+  Assets:Bank:Checking   4,000.00 USD
+  Income:Salary
+
+2026-01-10 * "Market" "Groceries"
+  Expenses:Food           (45.50 + 14.50) * 2 USD
+  Assets:Bank:Checking
+
+; Cost basis determines balancing weight (10 * 100.00 = 1000.00 USD; @ 102.00 is price only)
+2026-01-15 * "Broker" "Buy VTI"
+  Assets:Brokerage        10 VTI {100.00 USD, 2026-01-15} @ 102.00 USD
+  Assets:Bank:Checking   -1,000.00 USD
+
+; Total cost {{...}} determines balancing weight
+2026-01-18 * "Broker" "Buy more VTI"
+  Assets:Brokerage        5 VTI {{525.00 USD}}
+  Assets:Bank:Checking
+
+; FX conversion via unit price @
+2026-01-20 * "Wise" "Convert USD to BRL"
+  Assets:Wallet           500.00 BRL @ 0.20 USD
+  Assets:Bank:Checking   -100.00 USD
+
+; FX conversion via total price @@
+2026-01-22 * "Wise" "Convert more USD to BRL"
+  Assets:Wallet           1,030.00 BRL @@ 200.00 USD
+  Assets:Bank:Checking
+
+; Checking balance on 2026-01-25: 5000 + 4000 - 120 - 1000 - 525 - 100 - 200 = 7055.00 USD
+2026-01-25 balance Assets:Bank:Checking 7,055.00 USD
+; Transaction on SAME day 2026-01-25 runs AFTER balance assertion!
+2026-01-25 * "Cafe" "Coffee"
+  Expenses:Food           5.00 USD
+  Assets:Bank:Checking
+
+2026-01-26 balance Assets:Bank:Checking 7,050.00 USD
+2026-01-26 balance Assets:Brokerage 15 VTI
+2026-01-26 balance Assets:Wallet 1,530.00 BRL
+"""
+    let file: BeancountFile = parse(src)?
+    let state: LedgerState = compute_balances(file)?
+
+    assert state.transactions_verified == 7u64
+    assert state.balances_verified == 5u64
+    assert state.pads_applied == 1u64
+
+    assert state.balance_of("Assets:Bank:Checking", "USD") == Decimal.parse("7050.00")?
+    assert state.balance_of("Assets:Brokerage", "VTI") == Decimal.parse("15")?
+    assert state.balance_of("Assets:Wallet", "BRL") == Decimal.parse("1530.00")?
+    assert state.balance_of("Equity:Opening-Balances", "USD") == Decimal.parse("-5000.00")?
+    assert state.balance_of("Income:Salary", "USD") == Decimal.parse("-4000.00")?
+    assert state.balance_of("Expenses:Food", "USD") == Decimal.parse("125.00")?
+
+    let checking_bals: Vec<Amount> = state.account_balances("Assets:Bank:Checking")
+    assert checking_bals.len() == 1u64
+    assert checking_bals[0u64].value == Decimal.parse("7050.00")?
+    let all_bals: Vec<AccountBalance> = state.all_balances()
+    assert all_bals.len() == 6u64
+}
+
+test "ledger_detects_unbalanced_multiple_elided_and_balance_failures" {
+    // 1. Unbalanced transaction
+    let unbal: BeancountFile = parse("2026-01-01 * \"Bad\"\n  Expenses:Food  10.00 USD\n  Assets:Cash  -9.00 USD\n")?
+    match try compute_balances(unbal) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .UnbalancedTransaction { line, currency, residual } => {
+                assert line == 1u64
+                assert currency == "USD"
+                assert residual == Decimal.parse("1.00")?
+            },
+            _ => assert false,
+        },
+    }
+
+    // 2. Multiple elided postings
+    let multi_elided: BeancountFile = parse("2026-01-01 * \"Two elided\"\n  Expenses:Food\n  Assets:Cash\n")?
+    match try compute_balances(multi_elided) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .MultipleElidedPostings { line } => assert line == 1u64,
+            _ => assert false,
+        },
+    }
+
+    // 3. Balance assertion failure
+    let bad_bal: BeancountFile = parse("2026-01-01 * \"Init\"\n  Assets:Cash  100.00 USD\n  Equity:Open\n2026-01-02 balance Assets:Cash  99.00 USD\n")?
+    match try compute_balances(bad_bal) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .BalanceAssertionFailed { account, expected, actual, .. } => {
+                assert account == "Assets:Cash"
+                assert expected == Decimal.parse("99.00")?
+                assert actual == Decimal.parse("100.00")?
+            },
+            _ => assert false,
+        },
+    }
+
+    // 4. Explicit tolerance allows slight rounding difference
+    let tol_ok: BeancountFile = parse("2026-01-01 * \"Init\"\n  Assets:Cash  100.00 USD\n  Equity:Open\n2026-01-02 balance Assets:Cash  100.04 ~ 0.05 USD\n")?
+    let st: LedgerState = compute_balances(tol_ok)?
+    assert st.balances_verified == 1u64
+
+    // 5. Strict open/close check
+    let not_open: BeancountFile = parse("2026-01-01 * \"Unopened\"\n  Assets:Cash  10 USD\n  Equity:Open\n")?
+    match try compute_balances_with(not_open, BalanceOptions.strict()) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .AccountNotOpen { account, .. } => assert account == "Assets:Cash",
+            _ => assert false,
+        },
+    }
+
+    let closed_use: BeancountFile = parse("2026-01-01 open Assets:Cash\n2026-01-01 open Equity:Open\n2026-01-02 close Assets:Cash\n2026-01-03 * \"After close\"\n  Assets:Cash  10 USD\n  Equity:Open\n")?
+    match try compute_balances_with(closed_use, BalanceOptions.strict()) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .AccountClosed { account, .. } => assert account == "Assets:Cash",
+            _ => assert false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. @budget(max_heap_allocs: 0) Proofs — BeancountStreamIter & Sub-Iterators
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_walk(data: [u8]) -> (u64, u64, u64, u64) fails { BeancountError } {
+    let it: BeancountStreamIter = BeancountStreamIter.new(data)
+    let scratch: [u8; 512] = [0u8; 512]
+    let directives: u64 = 0u64
+    let postings: u64 = 0u64
+    let metas: u64 = 0u64
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .OptionDir { name, value, .. } => {
+                let n1: u64 = unescape_string_into(data, name, mut scratch)?
+                let n2: u64 = unescape_string_into(data, value, mut scratch)?
+                h = (h ^ n1 ^ n2) * 0x0100_0000_01b3u64
+            },
+            .Plugin { name, has_config, config, .. } => {
+                let n1: u64 = unescape_string_into(data, name, mut scratch)?
+                let n2: u64 = if has_config { unescape_string_into(data, config, mut scratch)? } else { 0u64 }
+                h = (h ^ n1 ^ n2) * 0x0100_0000_01b3u64
+            },
+            .Include { path, .. } => {
+                let n1: u64 = unescape_string_into(data, path, mut scratch)?
+                h = (h ^ n1) * 0x0100_0000_01b3u64
+            },
+            .PushTag { tag, .. } | .PopTag { tag, .. } => {
+                h = (h ^ tag.len()) * 0x0100_0000_01b3u64
+            },
+            .PushMeta { key, .. } | .PopMeta { key, .. } => {
+                h = (h ^ key.len()) * 0x0100_0000_01b3u64
+            },
+            .Transaction { date, has_payee, payee, has_narration, narration, tags_links, line, .. } => {
+                directives += 1u64
+                let dn: u64 = date.write_into(mut scratch)?
+                h = (h ^ dn) * 0x0100_0000_01b3u64
+                if has_payee {
+                    let pn: u64 = unescape_string_into(data, payee, mut scratch)?
+                    h = (h ^ pn) * 0x0100_0000_01b3u64
+                }
+                if has_narration {
+                    let nn: u64 = unescape_string_into(data, narration, mut scratch)?
+                    h = (h ^ nn) * 0x0100_0000_01b3u64
+                }
+                let tlit: TagLinkIter = TagLinkIter.new(tags_links, line)
+                loop {
+                    let .Some(tl) = tlit.next(data)? else { break }
+                    match tl {
+                        .Tag { name } => { h = (h ^ name.len()) * 0x0100_0000_01b3u64 },
+                        .Link { name } => { h = (h ^ name.len()) * 0x0100_0000_01b3u64 },
+                    }
+                }
+            },
+            .Posting { account, has_amount, amount, currency, .. } => {
+                postings += 1u64
+                h = (h ^ account.len()) * 0x0100_0000_01b3u64
+                if has_amount {
+                    let an: u64 = amount.write_into(mut scratch)?
+                    h = (h ^ an ^ currency.len()) * 0x0100_0000_01b3u64
+                }
+            },
+            .PostingCost { has_amount, amount, has_label, label, .. } => {
+                if has_amount {
+                    let an: u64 = amount.write_into(mut scratch)?
+                    h = (h ^ an) * 0x0100_0000_01b3u64
+                }
+                if has_label {
+                    let ln: u64 = unescape_string_into(data, label, mut scratch)?
+                    h = (h ^ ln) * 0x0100_0000_01b3u64
+                }
+            },
+            .PostingPrice { amount, currency, .. } => {
+                let an: u64 = amount.write_into(mut scratch)?
+                h = (h ^ an ^ currency.len()) * 0x0100_0000_01b3u64
+            },
+            .Metadata { key, value, .. } => {
+                metas += 1u64
+                h = (h ^ key.len()) * 0x0100_0000_01b3u64
+                match value {
+                    .StringVal { raw } => {
+                        let sn: u64 = unescape_string_into(data, raw, mut scratch)?
+                        h = (h ^ sn) * 0x0100_0000_01b3u64
+                    },
+                    .NumberVal { value } => {
+                        let nn: u64 = value.write_into(mut scratch)?
+                        h = (h ^ nn) * 0x0100_0000_01b3u64
+                    },
+                    .AmountVal { value, currency } => {
+                        let nn: u64 = value.write_into(mut scratch)?
+                        h = (h ^ nn ^ currency.len()) * 0x0100_0000_01b3u64
+                    },
+                    _ => { h = (h ^ 7u64) * 0x0100_0000_01b3u64 },
+                }
+            },
+            .Open { account, currencies, line, .. } => {
+                directives += 1u64
+                h = (h ^ account.len()) * 0x0100_0000_01b3u64
+                let cit: CurrencyListIter = CurrencyListIter.new(currencies, line)
+                loop {
+                    let .Some(c) = cit.next(data)? else { break }
+                    h = (h ^ c.len()) * 0x0100_0000_01b3u64
+                }
+            },
+            .Custom { type_name, values, line, .. } => {
+                directives += 1u64
+                let tn: u64 = unescape_string_into(data, type_name, mut scratch)?
+                h = (h ^ tn) * 0x0100_0000_01b3u64
+                let vit: CustomValueIter = CustomValueIter.new(values, line)
+                loop {
+                    let .Some(_) = vit.next(data)? else { break }
+                    h = (h ^ 13u64) * 0x0100_0000_01b3u64
+                }
+            },
+            .Close { .. } | .Commodity { .. } | .Balance { .. } | .Pad { .. }
+            | .Price { .. } | .Event { .. } | .Note { .. } | .Document { .. } | .Query { .. } => {
+                directives += 1u64
+                h = (h ^ 3u64) * 0x0100_0000_01b3u64
+            },
+        }
+    }
+    (directives, postings, metas, h)
+}
+
+test "zero_alloc_budget_proof_full_ledger" {
+    let ledger: str = """
+option "title" "Zero Alloc Proof"
+plugin "beancount.plugins.auto_accounts" "mode=fast"
+include "extra.beancount"
+pushtag #q1
+pushmeta env: "prod"
+2026-01-01 commodity USD
+2026-01-01 open Assets:Bank:Checking USD, BRL "STRICT"
+  bank: "Acme \\"Bank\\""
+2026-01-01 open Expenses:Cloud USD
+2026-01-01 pad Assets:Bank:Checking Equity:Opening
+2026-01-02 balance Assets:Bank:Checking 10,000.00 ~ 0.01 USD
+2026-01-05 * "AWS" "Cloud bill" #infra ^inv-99
+  region: "us-east-1"
+  cost_center: 42
+  Expenses:Cloud  (120.50 + 29.50) * 2 USD {1.00 USD, 2026-01-05, "lot-x"} @ 5.10 BRL
+    service: "ec2"
+  Assets:Bank:Checking  -300.00 USD
+2026-01-10 price USD 5.12 BRL
+2026-01-11 event "deploy" "v1.0"
+2026-01-12 note Assets:Bank:Checking "OK"
+2026-01-13 document Assets:Bank:Checking "stmt.pdf"
+2026-01-14 query "q" "SELECT *"
+2026-01-15 custom "kpi" "mrr" 15000.00 USD TRUE
+2026-12-31 close Expenses:Cloud
+popmeta env:
+poptag #q1
+"""
+    let (dirs, posts, metas, h): (u64, u64, u64, u64) = zero_alloc_stream_walk(ledger)?
+    assert dirs == 13u64
+    assert posts == 2u64
+    assert metas == 4u64
+    assert h != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. std.Tape Property Tests & Zero-Trap Arbitrary-Byte Fuzzing
+// ---------------------------------------------------------------------------
+
+test "property_decimal_algebra_and_text_roundtrip" (_seed: u64, mut t: std.Tape) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let m1: i64 = t.pick(200_000u64).to_i64() - 100_000i64
+        let s1: u8 = t.pick(7u64).to_u8()
+        let m2: i64 = t.pick(200_000u64).to_i64() - 100_000i64
+        let s2: u8 = t.pick(7u64).to_u8()
+
+        let a: Decimal = Decimal.from_i64_scale(m1, s1)?
+        let b: Decimal = Decimal.from_i64_scale(m2, s2)?
+
+        // Commutativity & inverse
+        let ab: Decimal = a.add(b)?
+        assert ab == b.add(a)?
+        assert ab.sub(b)? == a
+        assert a.mul(b)? == b.mul(a)?
+
+        // Text round-trip & normalization equivalence
+        let reparsed: Decimal = Decimal.parse(a.to_str())?
+        assert reparsed == a
+        assert a.normalize() == a
+        assert a.neg().neg() == a
+
+        // Exact division round-trip for power-of-2/5 divisors (2, 4, 5, 8, 10, 25)
+        let divs: [i64; 6] = [2i64, 4i64, 5i64, 8i64, 10i64, 25i64]
+        let dv: Decimal = Decimal.from_i64(divs[t.pick(6u64)])
+        let q: Decimal = a.div(dv)?
+        assert q.mul(dv)? == a
+
+        i += 1u64
+    }
+}
+
+test "property_writer_parser_roundtrip_and_double_entry_conservation" (_seed: u64, mut t: std.Tape) {
+    let accounts: [str; 4] = [
+        "Assets:Bank:Checking",
+        "Assets:Savings",
+        "Expenses:Operations",
+        "Income:Revenue",
+    ]
+    let currencies: [str; 3] = ["USD", "BRL", "EUR"]
+
+    let file: BeancountFile = BeancountFile.new()
+    file.options.push(BeanOption { name: "title", value: "Prop Ledger", line: 1u64 })
+    file.directives.push(Directive {
+        date: Date.from_ymd(2026u16, 1u8, 1u8)?,
+        content: .Open(OpenDir { account: "Assets:Bank:Checking", currencies: ["USD", "BRL", "EUR"], booking_method: .Some("STRICT") }),
+        metadata: [],
+        line: 2u64,
+    })
+
+    let n_txns: u64 = 3u64 + t.pick(8u64)
+    let ti: u64 = 0u64
+    while ti < n_txns {
+        let day: u8 = (1u64 + t.pick(28u64)).to_u8()
+        let month: u8 = (1u64 + t.pick(12u64)).to_u8()
+        let a1: str = accounts[t.pick(4u64)].clone()
+        let a2: str = accounts[t.pick(4u64)].clone()
+        let cur: str = currencies[t.pick(3u64)].clone()
+        let cents: i64 = (1u64 + t.pick(500_000u64)).to_i64()
+        let amt: Decimal = Decimal.from_i64_scale(cents, 2u8)?
+        let use_elide: bool = t.pick(2u64) == 0u64
+        let p2_amt: Option<Amount> = if use_elide {
+            .None
+        } else {
+            .Some(Amount { value: amt.neg(), currency: cur.clone() })
+        }
+
+        file.directives.push(Directive {
+            date: Date.from_ymd(2026u16, month, day)?,
+            content: .Transaction(Transaction {
+                flag: .Some(42u8),
+                payee: .Some("Payee"),
+                narration: .Some("Auto txn"),
+                tags: ["prop"],
+                links: ["ref-1"],
+                postings: [
+                    Posting {
+                        flag: .None,
+                        account: move a1,
+                        amount: .Some(Amount { value: amt, currency: move cur }),
+                        cost: .None,
+                        price: .None,
+                        metadata: [],
+                        line: 0u64,
+                    },
+                    Posting {
+                        flag: .None,
+                        account: move a2,
+                        amount: move p2_amt,
+                        cost: .None,
+                        price: .None,
+                        metadata: [],
+                        line: 0u64,
+                    },
+                ],
+            }),
+            metadata: [],
+            line: 0u64,
+        })
+        ti += 1u64
+    }
+
+    // 1. Canonical format -> re-parse -> exact round-trip idempotence
+    let text: str = format_file(file)?
+    let reparsed: BeancountFile = parse(text)?
+    assert reparsed.directives.len() == file.directives.len()
+    let text2: str = format_file(reparsed)?
+    assert text == text2
+    let reparsed2: BeancountFile = parse(text2)?
+    let di: u64 = 0u64
+    while di < reparsed.directives.len() {
+        assert reparsed.directives[di].date == reparsed2.directives[di].date
+        assert reparsed.directives[di].content == reparsed2.directives[di].content
+        di += 1u64
+    }
+
+    // 2. Fundamental Law of Double-Entry Accounting: sum of ALL account balances per currency == 0!
+    let state: LedgerState = compute_balances(reparsed)?
+    assert state.transactions_verified == n_txns
+    let all_rows: Vec<AccountBalance> = state.all_balances()
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let cur: str = currencies[ci]
+        let total: Decimal = Decimal.ZERO
+        let ri: u64 = 0u64
+        while ri < all_rows.len() {
+            if all_rows[ri].currency == cur {
+                total = total.add(all_rows[ri].balance)?
+            }
+            ri += 1u64
+        }
+        assert total.is_zero()
+        ci += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fuzz_stream(data: [u8]) -> bool {
+    let it: BeancountStreamIter = BeancountStreamIter.new(data)
+    let steps: u64 = 0u64
+    loop {
+        if steps > 1024u64 {
+            return false
+        }
+        match try it.next() {
+            .Ok(.Some(_)) => { steps += 1u64 },
+            .Ok(.None) => return true,
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+test "fuzz_arbitrary_and_mutated_bytes_never_trap" (_seed: u64, mut t: std.Tape) {
+    // Pure arbitrary bytes
+    let raw: Vec<u8> = []
+    let len: u64 = t.pick(128u64)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let s1: bool = zero_alloc_fuzz_stream(raw.view_of())
+    let p1: Result<BeancountFile, BeancountError> = try parse_bytes(raw.view_of())
+    assert (s1 || !s1) && (p1.is_ok() || p1.is_err())
+
+    // Structured Beancount seed with random byte mutations
+    let base: [u8] = "2026-01-15 * \"Shop\" \"Food\" #t ^l\n  k: 12.50 USD\n  Assets:Cash  (10 + 5) / 3 USD {1.00 USD, 2026-01-15} @ 5.00 BRL\n  Expenses:Food\n"
+    let mut_buf: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < base.len() {
+        mut_buf.push(base[bi])
+        bi += 1u64
+    }
+    let muts: u64 = 1u64 + t.pick(6u64)
+    let mi: u64 = 0u64
+    while mi < muts {
+        let idx: u64 = t.pick(mut_buf.len())
+        let byte_val: u8 = t.pick(128u64).to_u8()
+        match try Vec.replace(mut mut_buf, idx, byte_val) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        mi += 1u64
+    }
+    let s2: bool = zero_alloc_fuzz_stream(mut_buf.view_of())
+    let p2: Result<BeancountFile, BeancountError> = try parse_bytes(mut_buf.view_of())
+    assert (s2 || !s2) && (p2.is_ok() || p2.is_err())
+}
+
+test "ledger_multi_currency_elided_posting_and_fx_conversion" {
+    let src: str = """
+2026-02-01 * "Multi-currency expense reimbursement"
+  Expenses:Travel   120.00 USD
+  Expenses:Travel   350.00 BRL
+  Assets:Wallet
+"""
+    let file: BeancountFile = parse(src)?
+    let state: LedgerState = compute_balances(file)?
+    assert state.balance_of("Expenses:Travel", "USD") == Decimal.parse("120.00")?
+    assert state.balance_of("Expenses:Travel", "BRL") == Decimal.parse("350.00")?
+    assert state.balance_of("Assets:Wallet", "USD") == Decimal.parse("-120.00")?
+    assert state.balance_of("Assets:Wallet", "BRL") == Decimal.parse("-350.00")?
+    let wallet_bals: Vec<Amount> = state.account_balances("Assets:Wallet")
+    assert wallet_bals.len() == 2u64
+    assert wallet_bals[0u64].currency == "BRL"
+    assert wallet_bals[1u64].currency == "USD"
+}
+
+test "ledger_out_of_order_dates_and_same_day_precedence" {
+    // Directives placed intentionally out of date order; balance on 2026-01-10
+    // must evaluate BEFORE transaction on 2026-01-10, AFTER transaction on 2026-01-05.
+    let src: str = """
+2026-01-10 * "Lunch"
+  Expenses:Food  20.00 USD
+  Assets:Cash
+
+2026-01-10 balance Assets:Cash  100.00 USD
+
+2026-01-05 * "Initial deposit"
+  Assets:Cash  100.00 USD
+  Equity:Opening
+
+2026-01-11 balance Assets:Cash  80.00 USD
+"""
+    let file: BeancountFile = parse(src)?
+    let state: LedgerState = compute_balances(file)?
+    assert state.balances_verified == 2u64
+    assert state.balance_of("Assets:Cash", "USD") == Decimal.parse("80.00")?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stream_offset_and_line_check(data: [u8]) -> (u64, u64) fails { BeancountError } {
+    let it: BeancountStreamIter = BeancountStreamIter.new(data)
+    let events: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        events += 1u64
+    }
+    (events, it.offset())
+}
+
+test "zero_alloc_stream_offset_and_line_tracking" {
+    let src: str = "2026-01-01 open Assets:Cash USD\n2026-01-02 * \"Pay\"\n  Assets:Cash 10 USD\n  Income:Sales\n"
+    let raw: [u8] = src
+    let (ev_cnt, end_off): (u64, u64) = zero_alloc_stream_offset_and_line_check(raw)?
+    assert ev_cnt == 4u64
+    assert end_off == raw.len()
+}

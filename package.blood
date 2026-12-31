@@ -1,0 +1,11 @@
+/// Pure Blood Beancount v2/v3 double-entry plain-text accounting lexer,
+/// zero-allocation streaming scanner, exact fixed-scale decimal arithmetic,
+/// complete AST parser, double-entry ledger balance engine, and canonical writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "beancount"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

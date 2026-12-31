@@ -1,0 +1,245 @@
+/// Exact fixed-scale `Decimal`, Beancount arithmetic expression evaluator,
+/// and Gregorian `Date` validation test suite.
+namespace beancount
+
+test "decimal_parse_literals_and_commas" {
+    let a: Decimal = Decimal.parse("0")?
+    assert a.is_zero()
+    assert !a.is_negative()
+    assert a.to_str() == "0"
+
+    let b: Decimal = Decimal.parse("-0.00")?
+    assert b.is_zero()
+    assert !b.is_negative()
+    assert b.scale() == 2u8
+    assert b.normalize().scale() == 0u8
+
+    let c: Decimal = Decimal.parse("1,234,567.89")?
+    assert c.to_str() == "1234567.89"
+    assert c.scale() == 2u8
+
+    let d: Decimal = Decimal.parse(".125")?
+    assert d.to_str() == "0.125"
+
+    let e: Decimal = Decimal.parse("42.")?
+    assert e == Decimal.from_i64(42i64)
+
+    let f: Decimal = Decimal.parse("- 98,765.4321")?
+    assert f.is_negative()
+    assert f.to_str() == "-98765.4321"
+
+    let tiny: Decimal = Decimal.parse("0.0000000000000000000000000001")?
+    assert tiny.scale() == 28u8
+    assert tiny.to_str() == "0.0000000000000000000000000001"
+}
+
+test "decimal_exact_arithmetic_no_float_drift" {
+    // Classic 0.1 + 0.2 == 0.3 (exact, zero float drift!)
+    let d01: Decimal = Decimal.parse("0.1")?
+    let d02: Decimal = Decimal.parse("0.2")?
+    let d03: Decimal = Decimal.parse("0.3")?
+    assert d01.add(d02)? == d03
+    assert d01.add(d02)?.to_str() == "0.3"
+
+    // Large 96-bit mantissa (> 2^64) multiplication & division
+    let big1: Decimal = Decimal.parse("100000000000000000000")? // 10^20
+    let big2: Decimal = Decimal.parse("25000000")?              // 2.5e7
+    let prod: Decimal = big1.mul(big2)?
+    assert prod.to_str() == "2500000000000000000000000000"
+    let back: Decimal = prod.div(big2)?
+    assert back == big1
+
+    // Repeating decimal division with HalfEven rounding matching rust_decimal
+    let one: Decimal = Decimal.from_i64(1i64)
+    let two: Decimal = Decimal.from_i64(2i64)
+    let three: Decimal = Decimal.from_i64(3i64)
+    let third: Decimal = one.div(three)?
+    assert third.to_str() == "0.3333333333333333333333333333"
+    let two_thirds: Decimal = two.div(three)?
+    assert two_thirds.to_str() == "0.6666666666666666666666666667"
+
+    // Exact terminating division
+    let q: Decimal = Decimal.parse("100.00")?.div(Decimal.parse("8")?)?
+    assert q == Decimal.parse("12.5")?
+    assert q.normalize().to_str() == "12.5"
+
+    // Cross-scale comparison & normalization
+    let x1: Decimal = Decimal.parse("10.00")?
+    let x2: Decimal = Decimal.parse("10")?
+    assert x1 == x2
+    assert !x1.exact_eq(x2)
+    assert x1.normalize().exact_eq(x2)
+    assert Decimal.parse("-5.5")?.lt(Decimal.parse("-5.49")?)
+    assert Decimal.parse("5.5")?.gt(Decimal.parse("5.4999")?)
+}
+
+test "decimal_expressions_upstream_parity" {
+    assert eval_expr("10")? == Decimal.parse("10")?
+    assert eval_expr("1,000")? == Decimal.parse("1000")?
+    assert eval_expr("-1")? == Decimal.parse("-1")?
+    assert eval_expr("- 1")? == Decimal.parse("-1")?
+    assert eval_expr("- 1 + 3")? == Decimal.parse("2")?
+    assert eval_expr("-(1)")? == Decimal.parse("-1")?
+    assert eval_expr("-(-2 + 1)")? == Decimal.parse("1")?
+    assert eval_expr("- (1)")? == Decimal.parse("-1")?
+    assert eval_expr("- (- 2 + 1)")? == Decimal.parse("1")?
+    assert eval_expr("1 + 1 + 2")? == Decimal.parse("4")?
+    assert eval_expr("2 + 10 - 5")? == Decimal.parse("7")?
+    assert eval_expr("-2+10-5")? == Decimal.parse("3")?
+    assert eval_expr("10--2")? == Decimal.parse("12")?
+    assert eval_expr("2 + 10 + -5")? == Decimal.parse("7")?
+    assert eval_expr("2 * 3 + 4")? == Decimal.parse("10")?
+    assert eval_expr("2*3+4")? == Decimal.parse("10")?
+    assert eval_expr("2 + 3 * 4")? == Decimal.parse("14")?
+    assert eval_expr("(2 + 3) * 4")? == Decimal.parse("20")?
+    assert eval_expr("( 2 + 3 ) * 4")? == Decimal.parse("20")?
+    assert eval_expr("2 + (3 * 4)")? == Decimal.parse("14")?
+    assert eval_expr("2 * 3 * 4")? == Decimal.parse("24")?
+    assert eval_expr("2 / 4")? == Decimal.parse("0.5")?
+    assert eval_expr("6 / 3 / 2")? == Decimal.parse("1")?
+    assert eval_expr("6/3/2")? == Decimal.parse("1")?
+    assert eval_expr("6 * 3 / 2")? == Decimal.parse("9")?
+    assert eval_expr("6 / 3 * 2")? == Decimal.parse("4")?
+    assert eval_expr("6 / 3 + 2")? == Decimal.parse("4")?
+    assert eval_expr("6 + 3 / 2")? == Decimal.parse("7.5")?
+    assert eval_expr("1,200.50 * (1 + 0.10) - 20.55")? == Decimal.parse("1300")?
+}
+
+test "decimal_rejects_invalid_and_div_by_zero" {
+    assert (try Decimal.parse("")).is_err()
+    assert (try Decimal.parse("10..2")).is_err()
+    assert (try Decimal.parse("-")).is_err()
+    assert (try Decimal.parse("abc")).is_err()
+    assert (try eval_expr("10 / 0")).is_err()
+    assert (try eval_expr("(1 + 2")).is_err()
+    // Anti-DoS nesting depth guard
+    let deep: str = "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+    assert (try eval_expr(deep)).is_err()
+}
+
+test "date_gregorian_calendar_and_leap_years" {
+    assert is_leap_year(2000u16)
+    assert is_leap_year(2024u16)
+    assert is_leap_year(1600u16)
+    assert !is_leap_year(1900u16)
+    assert !is_leap_year(2026u16)
+
+    let leap: Date = Date.parse("2024-02-29")?
+    assert leap.year == 2024u16 && leap.month == 2u8 && leap.day == 29u8
+    assert leap.to_str() == "2024-02-29"
+
+    let slash: Date = Date.parse("2026/06/28")?
+    assert slash == Date.from_ymd(2026u16, 6u8, 28u8)?
+    assert Date.cmp(leap, slash) is .Less
+
+    // Invalid dates must fail
+    assert (try Date.parse("2026-02-29")).is_err()
+    assert (try Date.parse("1900-02-29")).is_err()
+    assert (try Date.parse("2026-00-01")).is_err()
+    assert (try Date.parse("2026-13-01")).is_err()
+    assert (try Date.parse("2026-04-31")).is_err()
+    assert (try Date.parse("2026-06-31")).is_err()
+    assert (try Date.parse("2026-09-31")).is_err()
+    assert (try Date.parse("2026-11-31")).is_err()
+    assert (try Date.parse("2026-01/01")).is_err()
+    assert (try Date.parse("2026-1-01")).is_err()
+}
+
+test "account_and_currency_validation" {
+    assert is_valid_account("Assets:Cash")
+    assert is_valid_account("Assets:US:BofA:Checking")
+    assert is_valid_account("Liabilities:Credit-Card:2026")
+    assert is_valid_account("Equity:Opening-Balances")
+    assert is_valid_account("Income:AcmeCorp:Salary")
+    assert is_valid_account("Expenses:Taxes:TY2026:Federal")
+    assert is_valid_account("Aktiva:MyBank:Checking")
+    assert account_type_of("Assets:Cash") == .Assets
+    assert account_type_of("Liabilities:Card") == .Liabilities
+    assert account_type_of("Equity:Open") == .Equity
+    assert account_type_of("Income:Work") == .Income
+    assert account_type_of("Expenses:Food") == .Expenses
+    assert account_type_of("Ausgaben:Essen") == .Custom
+
+    assert !is_valid_account("Assets")
+    assert !is_valid_account("Assets:")
+    assert !is_valid_account("Assets::Cash")
+    assert !is_valid_account("Assets:cash")
+    assert !is_valid_account("oops")
+
+    assert is_valid_currency("USD")
+    assert is_valid_currency("BRL")
+    assert is_valid_currency("A")
+    assert is_valid_currency("A1")
+    assert is_valid_currency("USD'42-CHF_EUR.PLN")
+    assert is_valid_currency("/ESZ26")
+    assert !is_valid_currency("")
+    assert !is_valid_currency("usd")
+    assert !is_valid_currency("Hello")
+    assert !is_valid_currency("1SD")
+    assert !is_valid_currency("US-")
+    assert !is_valid_currency("-US")
+}
+
+test "decimal_large_96bit_addition_subtraction_and_overflow" {
+    // Values > 2^64 (requiring 96-bit mantissa)
+    let a: Decimal = Decimal.parse("18446744073709551616.50")? // 2^64 + 0.50
+    let b: Decimal = Decimal.parse("18446744073709551616.75")? // 2^64 + 0.75
+    let sum: Decimal = a.add(b)?
+    assert sum.to_str() == "36893488147419103233.25"
+    let diff: Decimal = sum.sub(a)?
+    assert diff == b
+    assert b.sub(sum)? == a.neg()
+
+    // Scale-0 overflow (> 2^96 - 1) fails cleanly with DecimalOverflow
+    let huge: Decimal = Decimal.parse("79228162514264337593543950335")?
+    assert (try huge.add(Decimal.ONE)).is_err()
+    assert (try huge.mul(Decimal.from_i64(2i64))).is_err()
+}
+
+test "decimal_parts_signum_abs_neg_and_write_into" {
+    let d: Decimal = Decimal.from_parts(12345u64, 0u32, true, 3u8)?
+    assert d.signum() == -1i8
+    assert d.is_negative()
+    assert !d.is_positive()
+    assert !d.is_zero()
+    assert d.mantissa_lo() == 12345u64
+    assert d.mantissa_hi() == 0u32
+    assert d.scale() == 3u8
+    assert d.to_str() == "-12.345"
+    assert d.abs().to_str() == "12.345"
+    assert d.abs().signum() == 1i8
+    assert Decimal.ZERO.signum() == 0i8
+
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = d.write_into(mut buf)?
+    assert n == 7u64
+    assert bytes_eq(buf[0u64..n], b"-12.345")
+
+    // BufferTooSmall error
+    let tiny: [u8; 3] = [0u8; 3]
+    assert (try d.write_into(mut tiny)).is_err()
+}
+
+test "decimal_expression_precedence_and_nested_negation" {
+    assert eval_expr("-(2 + 3 * (4 - 1))")? == Decimal.parse("-11")?
+    assert eval_expr("+ (10 + 5) / 3")? == Decimal.parse("5")?
+    assert eval_expr("--42.50")? == Decimal.parse("42.5")?
+    assert eval_expr("1,000,000.00 / 8 + 0.50 * 4")? == Decimal.parse("125002")?
+    assert eval_expr("(100 - 25) / (3 * 5)")? == Decimal.parse("5")?
+}
+
+test "date_leap_century_boundaries_and_write_into" {
+    let d1: Date = Date.from_ymd(1600u16, 2u8, 29u8)?
+    let d2: Date = Date.from_ymd(2000u16, 2u8, 29u8)?
+    let d3: Date = Date.from_ymd(2400u16, 2u8, 29u8)?
+    assert Date.cmp(d1, d2) is .Less
+    assert Date.cmp(d2, d3) is .Less
+    assert (try Date.from_ymd(1700u16, 2u8, 29u8)).is_err()
+    assert (try Date.from_ymd(1800u16, 2u8, 29u8)).is_err()
+    assert (try Date.from_ymd(2100u16, 2u8, 29u8)).is_err()
+
+    let buf: [u8; 10] = [0u8; 10]
+    let n: u64 = Date.from_ymd(9u16, 3u8, 7u8)?.write_into(mut buf)?
+    assert n == 10u64
+    assert bytes_eq(buf, b"0009-03-07")
+}

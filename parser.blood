@@ -1,0 +1,568 @@
+/// High-level owned Beancount v2/v3 AST parser (`parse`, `parse_bytes`,
+/// `parse_with_options`) built directly on the zero-allocation `BeancountStreamIter`.
+/// Resolves `pushtag`/`poptag` and `pushmeta`/`popmeta` stacks cleanly in source order.
+namespace beancount
+
+/// Materialize a borrowed `MetaValueView` into an owned `MetaValue`.
+priv fn materialize_meta_value(data: [u8], v: MetaValueView) -> MetaValue fails { BeancountError } {
+    match v {
+        .StringVal { raw } => .StringVal(unescape_string(data, raw)?),
+        .AccountVal { name } => .AccountVal(span_to_str(data, name)?),
+        .CurrencyVal { symbol } => .CurrencyVal(span_to_str(data, symbol)?),
+        .DateVal { date } => .DateVal(date),
+        .TagVal { name } => .TagVal(span_to_str(data, name)?),
+        .BoolVal { value } => .BoolVal(value),
+        .NumberVal { value } => .NumberVal(value),
+        .AmountVal { value, currency } => .AmountVal(Amount {
+            value: value,
+            currency: span_to_str(data, currency)?,
+        }),
+    }
+}
+
+/// Push `val` into `xs` only if an equal string is not already present (preserves order).
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    let i: u64 = 0u64
+    let n: u64 = xs.len()
+    while i < n {
+        if xs.get_view(i) is .Some(existing) {
+            if existing == val {
+                return
+            }
+        }
+        i += 1u64
+    }
+    xs.push(val.clone())
+}
+
+/// Remove the most recently pushed matching entry from a `Vec<str>` stack.
+priv fn pop_str_stack(mut stack: Vec<str>, target: str) {
+    let i: u64 = stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if stack.get_view(i) is .Some(s) {
+            if s == target {
+                // Shift remaining elements left to preserve order
+                let j: u64 = i
+                let last: u64 = stack.len() - 1u64
+                while j < last {
+                    let next_v: str = stack[j + 1u64].clone()
+                    match try Vec.replace(mut stack, j, move next_v) {
+                        .Ok(_) => {},
+                        .Err(_) => return,
+                    }
+                    j += 1u64
+                }
+                let _ = stack.pop() ?? ""
+                return
+            }
+        }
+    }
+}
+
+/// Remove the most recently pushed metadata entry with key `target` from `stack`.
+priv fn pop_meta_stack(mut stack: Vec<MetaEntry>, target: str) {
+    let i: u64 = stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if stack.get_view(i) is .Some(e) {
+            if e.key == target {
+                let j: u64 = i
+                let last: u64 = stack.len() - 1u64
+                while j < last {
+                    let next_v: MetaEntry = stack[j + 1u64].clone()
+                    let _ = Vec.replace(mut stack, j, move next_v) catch {
+                        std.NotFound { .. } => MetaEntry { key: "", value: .BoolVal(false) },
+                    }
+                    j += 1u64
+                }
+                let _ = stack.pop() ?? MetaEntry { key: "", value: .BoolVal(false) }
+                return
+            }
+        }
+    }
+}
+
+/// Insert or replace a metadata entry in `entries` (directive-level overrides `pushmeta`).
+priv fn upsert_meta(mut entries: Vec<MetaEntry>, move entry: MetaEntry) {
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        if entries.get_view(i) is .Some(existing) {
+            if existing.key == entry.key {
+                let _ = Vec.replace(mut entries, i, move entry) catch {
+                    std.NotFound { .. } => MetaEntry { key: "", value: .BoolVal(false) },
+                }
+                return
+            }
+        }
+        i += 1u64
+    }
+    entries.push(move entry)
+}
+
+/// Build the initial directive metadata list by copying active `pushmeta` entries.
+priv fn clone_meta_stack(stack: Vec<MetaEntry>) -> Vec<MetaEntry> {
+    let out: Vec<MetaEntry> = []
+    let i: u64 = 0u64
+    let n: u64 = stack.len()
+    while i < n {
+        if stack.get_view(i) is .Some(e) {
+            let ec: MetaEntry = e.to_owned()
+            upsert_meta(mut out, move ec)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parse a Beancount v2/v3 ledger string into an owned `BeancountFile` AST.
+pub fn parse(input: str) -> BeancountFile fails { BeancountError } {
+    parse_with_options(input, ParseOptions.default())?
+}
+
+/// Parse a UTF-8 byte slice into an owned `BeancountFile` AST.
+pub fn parse_bytes(data: [u8]) -> BeancountFile fails { BeancountError } {
+    parse_with_options(data, ParseOptions.default())?
+}
+
+/// Parse a UTF-8 byte slice into an owned `BeancountFile` AST with custom `ParseOptions`.
+pub fn parse_with_options(data: [u8], opts: ParseOptions) -> BeancountFile fails { BeancountError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { at } => fail BeancountError.InvalidUtf8 { offset: at },
+    }
+
+    let file: BeancountFile = BeancountFile.new()
+    let tag_stack: Vec<str> = []
+    let meta_stack: Vec<MetaEntry> = []
+    let it: BeancountStreamIter = BeancountStreamIter.with_options(data, opts)
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .OptionDir { name, value, line } => {
+                file.options.push(BeanOption {
+                    name: unescape_string(data, name)?,
+                    value: unescape_string(data, value)?,
+                    line: line,
+                })
+            },
+            .Plugin { name, has_config, config, line } => {
+                let cfg: Option<str> = if has_config {
+                    .Some(unescape_string(data, config)?)
+                } else {
+                    .None
+                }
+                file.plugins.push(BeanPlugin {
+                    name: unescape_string(data, name)?,
+                    config: move cfg,
+                    line: line,
+                })
+            },
+            .Include { path, line } => {
+                file.includes.push(BeanInclude {
+                    path: unescape_string(data, path)?,
+                    line: line,
+                })
+            },
+            .PushTag { tag, .. } => {
+                let t: str = span_to_str(data, tag)?
+                tag_stack.push(move t)
+            },
+            .PopTag { tag, .. } => {
+                let t: str = span_to_str(data, tag)?
+                pop_str_stack(mut tag_stack, t)
+            },
+            .PushMeta { key, value, .. } => {
+                let k: str = span_to_str(data, key)?
+                let v: MetaValue = materialize_meta_value(data, value)?
+                meta_stack.push(MetaEntry { key: move k, value: move v })
+            },
+            .PopMeta { key, .. } => {
+                let k: str = span_to_str(data, key)?
+                pop_meta_stack(mut meta_stack, k)
+            },
+            .Transaction { date, has_flag, flag, has_payee, payee, has_narration, narration, tags_links, line } => {
+                let opt_flag: Option<u8> = if has_flag { .Some(flag) } else { .None }
+                let opt_payee: Option<str> = if has_payee { .Some(unescape_string(data, payee)?) } else { .None }
+                let opt_narr: Option<str> = if has_narration { .Some(unescape_string(data, narration)?) } else { .None }
+                let tags: Vec<str> = []
+                let links: Vec<str> = []
+
+                // Apply active pushtag stack first
+                let ti: u64 = 0u64
+                while ti < tag_stack.len() {
+                    let st_owned: str = tag_stack[ti].clone()
+                    push_unique_str(mut tags, st_owned)
+                    ti += 1u64
+                }
+                // Then inline tags & links on transaction header
+                let tlit: TagLinkIter = TagLinkIter.new(tags_links, line)
+                loop {
+                    let .Some(tl) = tlit.next(data)? else { break }
+                    match tl {
+                        .Tag { name } => {
+                            let ts: str = span_to_str(data, name)?
+                            push_unique_str(mut tags, ts)
+                        },
+                        .Link { name } => {
+                            let ls: str = span_to_str(data, name)?
+                            push_unique_str(mut links, ls)
+                        },
+                    }
+                }
+
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Transaction(Transaction {
+                        flag: opt_flag,
+                        payee: move opt_payee,
+                        narration: move opt_narr,
+                        tags: move tags,
+                        links: move links,
+                        postings: [],
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Posting { has_flag, flag, account, has_amount, amount, currency, line } => {
+                let dlen: u64 = file.directives.len()
+                if dlen == 0u64 {
+                    fail BeancountError.InvalidSyntax { offset: account.start, line: line }
+                }
+                let opt_flag: Option<u8> = if has_flag { .Some(flag) } else { .None }
+                let opt_amt: Option<Amount> = if has_amount {
+                    .Some(Amount {
+                        value: amount,
+                        currency: span_to_str(data, currency)?,
+                    })
+                } else {
+                    .None
+                }
+                let posting: Posting = Posting {
+                    flag: opt_flag,
+                    account: span_to_str(data, account)?,
+                    amount: move opt_amt,
+                    cost: .None,
+                    price: .None,
+                    metadata: [],
+                    line: line,
+                }
+                let last_dir: Directive = file.directives.pop() catch {
+                    std.NotFound { .. } => fail BeancountError.InvalidSyntax { offset: account.start, line: line },
+                }
+                match last_dir.content {
+                    .Transaction(txn) => {
+                        let t: Transaction = txn
+                        t.postings.push(move posting)
+                        file.directives.push(Directive {
+                            date: last_dir.date,
+                            content: .Transaction(move t),
+                            metadata: move last_dir.metadata,
+                            line: last_dir.line,
+                        })
+                    },
+                    other => {
+                        file.directives.push(Directive {
+                            date: last_dir.date,
+                            content: move other,
+                            metadata: move last_dir.metadata,
+                            line: last_dir.line,
+                        })
+                        fail BeancountError.InvalidSyntax { offset: account.start, line: line }
+                    },
+                }
+            },
+            .PostingCost { has_amount, amount, currency, total_cost, has_date, date, has_label, label, merge, line } => {
+                let dlen: u64 = file.directives.len()
+                if dlen == 0u64 {
+                    fail BeancountError.InvalidCost { offset: 0u64, line: line }
+                }
+                let opt_amt: Option<Amount> = if has_amount {
+                    .Some(Amount { value: amount, currency: span_to_str(data, currency)? })
+                } else {
+                    .None
+                }
+                let opt_date: Option<Date> = if has_date { .Some(date) } else { .None }
+                let opt_label: Option<str> = if has_label { .Some(unescape_string(data, label)?) } else { .None }
+                let cost_spec: CostSpec = CostSpec {
+                    amount: move opt_amt,
+                    total_cost: total_cost,
+                    date: opt_date,
+                    label: move opt_label,
+                    merge: merge,
+                }
+                let last_dir: Directive = file.directives.pop() catch {
+                    std.NotFound { .. } => fail BeancountError.InvalidCost { offset: 0u64, line: line },
+                }
+                match last_dir.content {
+                    .Transaction(txn) => {
+                        let t: Transaction = txn
+                        if !t.postings.is_empty() {
+                            match try t.postings.pop() {
+                                .Ok(p) => {
+                                    let np: Posting = Posting { cost: .Some(move cost_spec), ..p }
+                                    t.postings.push(move np)
+                                },
+                                .Err(_) => {},
+                            }
+                        }
+                        file.directives.push(Directive {
+                            date: last_dir.date,
+                            content: .Transaction(move t),
+                            metadata: move last_dir.metadata,
+                            line: last_dir.line,
+                        })
+                    },
+                    other => {
+                        file.directives.push(Directive {
+                            date: last_dir.date,
+                            content: move other,
+                            metadata: move last_dir.metadata,
+                            line: last_dir.line,
+                        })
+                    },
+                }
+            },
+            .PostingPrice { kind, amount, currency, line } => {
+                let dlen: u64 = file.directives.len()
+                if dlen == 0u64 {
+                    fail BeancountError.InvalidPrice { offset: 0u64, line: line }
+                }
+                let price_ann: PriceAnnotation = PriceAnnotation {
+                    kind: kind,
+                    amount: Amount { value: amount, currency: span_to_str(data, currency)? },
+                }
+                let last_dir: Directive = file.directives.pop() catch {
+                    std.NotFound { .. } => fail BeancountError.InvalidPrice { offset: 0u64, line: line },
+                }
+                match last_dir.content {
+                    .Transaction(txn) => {
+                        let t: Transaction = txn
+                        if !t.postings.is_empty() {
+                            match try t.postings.pop() {
+                                .Ok(p) => {
+                                    let np: Posting = Posting { price: .Some(move price_ann), ..p }
+                                    t.postings.push(move np)
+                                },
+                                .Err(_) => {},
+                            }
+                        }
+                        file.directives.push(Directive {
+                            date: last_dir.date,
+                            content: .Transaction(move t),
+                            metadata: move last_dir.metadata,
+                            line: last_dir.line,
+                        })
+                    },
+                    other => {
+                        file.directives.push(Directive {
+                            date: last_dir.date,
+                            content: move other,
+                            metadata: move last_dir.metadata,
+                            line: last_dir.line,
+                        })
+                    },
+                }
+            },
+            .Metadata { key, value, is_posting, line } => {
+                let dlen: u64 = file.directives.len()
+                if dlen == 0u64 {
+                    fail BeancountError.InvalidMetadata { offset: key.start, line: line }
+                }
+                let entry: MetaEntry = MetaEntry {
+                    key: span_to_str(data, key)?,
+                    value: materialize_meta_value(data, value)?,
+                }
+                let last_dir: Directive = file.directives.pop() catch {
+                    std.NotFound { .. } => fail BeancountError.InvalidMetadata { offset: key.start, line: line },
+                }
+                if is_posting {
+                    match last_dir.content {
+                        .Transaction(txn) => {
+                            let t: Transaction = txn
+                            if !t.postings.is_empty() {
+                                match try t.postings.pop() {
+                                    .Ok(p) => {
+                                        let pmeta: Vec<MetaEntry> = p.metadata
+                                        upsert_meta(mut pmeta, move entry)
+                                        t.postings.push(Posting {
+                                            flag: p.flag,
+                                            account: move p.account,
+                                            amount: move p.amount,
+                                            cost: move p.cost,
+                                            price: move p.price,
+                                            metadata: move pmeta,
+                                            line: p.line,
+                                        })
+                                    },
+                                    .Err(_) => {},
+                                }
+                            }
+                            file.directives.push(Directive {
+                                date: last_dir.date,
+                                content: .Transaction(move t),
+                                metadata: move last_dir.metadata,
+                                line: last_dir.line,
+                            })
+                        },
+                        other => {
+                            let dmeta: Vec<MetaEntry> = last_dir.metadata
+                            upsert_meta(mut dmeta, move entry)
+                            file.directives.push(Directive {
+                                date: last_dir.date,
+                                content: move other,
+                                metadata: move dmeta,
+                                line: last_dir.line,
+                            })
+                        },
+                    }
+                } else {
+                    let dmeta: Vec<MetaEntry> = last_dir.metadata
+                    upsert_meta(mut dmeta, move entry)
+                    file.directives.push(Directive {
+                        date: last_dir.date,
+                        content: move last_dir.content,
+                        metadata: move dmeta,
+                        line: last_dir.line,
+                    })
+                }
+            },
+            .Open { date, account, currencies, has_booking, booking, line } => {
+                let curs: Vec<str> = []
+                let cit: CurrencyListIter = CurrencyListIter.new(currencies, line)
+                loop {
+                    let .Some(csp) = cit.next(data)? else { break }
+                    let cs: str = span_to_str(data, csp)?
+                    push_unique_str(mut curs, cs)
+                }
+                let bm: Option<str> = if has_booking { .Some(unescape_string(data, booking)?) } else { .None }
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Open(OpenDir {
+                        account: span_to_str(data, account)?,
+                        currencies: move curs,
+                        booking_method: move bm,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Close { date, account, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Close(CloseDir { account: span_to_str(data, account)? }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Commodity { date, currency, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Commodity(CommodityDir { currency: span_to_str(data, currency)? }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Balance { date, account, amount, currency, has_tolerance, tolerance, line } => {
+                let opt_tol: Option<Decimal> = if has_tolerance { .Some(tolerance) } else { .None }
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Balance(BalanceDir {
+                        account: span_to_str(data, account)?,
+                        amount: Amount { value: amount, currency: span_to_str(data, currency)? },
+                        tolerance: opt_tol,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Pad { date, account, source_account, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Pad(PadDir {
+                        account: span_to_str(data, account)?,
+                        source_account: span_to_str(data, source_account)?,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Price { date, currency, amount, amount_currency, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Price(PriceDir {
+                        currency: span_to_str(data, currency)?,
+                        amount: Amount { value: amount, currency: span_to_str(data, amount_currency)? },
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Event { date, name, value, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Event(EventDir {
+                        name: unescape_string(data, name)?,
+                        value: unescape_string(data, value)?,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Note { date, account, comment, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Note(NoteDir {
+                        account: span_to_str(data, account)?,
+                        comment: unescape_string(data, comment)?,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Document { date, account, path, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Document(DocumentDir {
+                        account: span_to_str(data, account)?,
+                        path: unescape_string(data, path)?,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Query { date, name, sql, line } => {
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Query(QueryDir {
+                        name: unescape_string(data, name)?,
+                        sql: unescape_string(data, sql)?,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+            .Custom { date, type_name, values, line } => {
+                let vals: Vec<MetaValue> = []
+                let vit: CustomValueIter = CustomValueIter.new(values, line)
+                loop {
+                    let .Some(mv) = vit.next(data)? else { break }
+                    vals.push(materialize_meta_value(data, mv)?)
+                }
+                file.directives.push(Directive {
+                    date: date,
+                    content: .Custom(CustomDir {
+                        type_name: unescape_string(data, type_name)?,
+                        values: move vals,
+                    }),
+                    metadata: clone_meta_stack(meta_stack),
+                    line: line,
+                })
+            },
+        }
+    }
+
+    file
+}

@@ -1,0 +1,1704 @@
+/// Zero-allocation streaming Beancount v2/v3 lexer and parser (`BeancountStreamIter`)
+/// plus zero-allocation sub-iterators (`TagLinkIter`, `CurrencyListIter`, `CustomValueIter`).
+/// Operates directly on borrowed `[u8]` with `@budget(max_heap_allocs: 0)` guaranteed.
+namespace beancount
+
+// Internal streaming state-machine phases
+priv const PHASE_TOP: u8 = 0u8
+priv const PHASE_DIR_META: u8 = 1u8
+priv const PHASE_TXN_BODY: u8 = 2u8
+priv const PHASE_POSTING_COST: u8 = 3u8
+priv const PHASE_POSTING_PRICE: u8 = 4u8
+priv const PHASE_POSTING_META: u8 = 5u8
+
+/// Configuration options for `BeancountStreamIter` and `parse_with_options`.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum nesting depth for parenthesized decimal expressions (anti-DoS).
+    pub max_expr_depth: u64 = DEFAULT_MAX_EXPR_DEPTH,
+    /// When `true`, unrecognized non-indented text lines ending in newline (such as
+    /// Org-mode prose) are silently skipped as comments (matching `beancount-parser` v2).
+    pub ignore_non_directive_lines: bool = false,
+}
+
+/// Default strict Beancount v2/v3 parse options.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        max_expr_depth: DEFAULT_MAX_EXPR_DEPTH,
+        ignore_non_directive_lines: false,
+    }
+}
+
+/// Permissive mode matching `beancount-parser 2.6.0` comment-line skipping.
+pub fn ParseOptions.beancount_parser_compat() -> ParseOptions {
+    ParseOptions {
+        max_expr_depth: DEFAULT_MAX_EXPR_DEPTH,
+        ignore_non_directive_lines: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Zero-Alloc Scanners
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_eol_byte(b: u8) -> bool {
+    b == 10u8 || b == 13u8
+}
+
+@inline(always)
+priv fn is_line_end_or_comment(data: [u8], pos: u64) -> bool {
+    let n: u64 = data.len()
+    if pos >= n {
+        return true
+    }
+    let b: u8 = data[pos]
+    b == 10u8 || b == 13u8 || b == 59u8
+}
+
+/// Advance past optional horizontal spaces, optional `; ...` comment, and line ending (`\r\n`, `\n`, or EOF).
+/// Returns `(next_pos, consumed_newline)`. Fails `InvalidSyntax` if trailing tokens remain on the line.
+priv fn consume_eol(data: [u8], pos: u64, line: u64) -> (u64, bool) fails { BeancountError } {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    if p < n && data[p] == 59u8 {
+        while p < n && !is_eol_byte(data[p]) {
+            p += 1u64
+        }
+    }
+    if p >= n {
+        return (p, false)
+    }
+    if data[p] == 13u8 {
+        p += 1u64
+        if p < n && data[p] == 10u8 {
+            p += 1u64
+        }
+        return (p, true)
+    }
+    if data[p] == 10u8 {
+        return (p + 1u64, true)
+    }
+    fail BeancountError.InvalidSyntax { offset: p, line: line }
+}
+
+/// Advance to the start of the next line (skipping everything on the current line).
+priv fn skip_to_next_line(data: [u8], pos: u64) -> (u64, bool) {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n && !is_eol_byte(data[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        return (p, false)
+    }
+    if data[p] == 13u8 {
+        p += 1u64
+        if p < n && data[p] == 10u8 {
+            p += 1u64
+        }
+        return (p, true)
+    }
+    (p + 1u64, true)
+}
+
+/// Scan a Beancount double-quoted string starting at `pos` (`"`).
+/// Returns `(inner_span, next_pos_after_closing_quote, newlines_inside)`.
+priv fn scan_quoted_string(data: [u8], pos: u64, line: u64) -> (Span, u64, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    if pos >= n || data[pos] != 34u8 {
+        fail BeancountError.InvalidSyntax { offset: pos, line: line }
+    }
+    let start: u64 = pos + 1u64
+    let p: u64 = start
+    let nl: u64 = 0u64
+    while p < n {
+        let b: u8 = data[p]
+        if b == 34u8 {
+            return (Span.new(start, p), p + 1u64, nl)
+        }
+        if b == 92u8 {
+            if p + 1u64 >= n {
+                fail BeancountError.UnterminatedString { offset: pos, line: line }
+            }
+            let nxt: u8 = data[p + 1u64]
+            if nxt == 10u8 {
+                nl += 1u64
+            }
+            p += 2u64
+        } else {
+            if b == 10u8 {
+                nl += 1u64
+            }
+            p += 1u64
+        }
+    }
+    fail BeancountError.UnterminatedString { offset: pos, line: line }
+}
+
+/// Tag / link identifier character check.
+@inline(always)
+priv fn is_tag_char(b: u8) -> bool {
+    is_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+}
+
+/// Scan `#tag` starting at `pos`. Returns `(tag_name_span_without_hash, next_pos)`.
+priv fn scan_tag_at(data: [u8], pos: u64, line: u64) -> (Span, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    if pos >= n || data[pos] != 35u8 {
+        fail BeancountError.InvalidSyntax { offset: pos, line: line }
+    }
+    let start: u64 = pos + 1u64
+    let p: u64 = start
+    while p < n && is_tag_char(data[p]) {
+        p += 1u64
+    }
+    if p == start {
+        fail BeancountError.InvalidSyntax { offset: pos, line: line }
+    }
+    (Span.new(start, p), p)
+}
+
+/// Scan `^link` starting at `pos`. Returns `(link_name_span_without_caret, next_pos)`.
+priv fn scan_link_at(data: [u8], pos: u64, line: u64) -> (Span, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    if pos >= n || data[pos] != 94u8 {
+        fail BeancountError.InvalidSyntax { offset: pos, line: line }
+    }
+    let start: u64 = pos + 1u64
+    let p: u64 = start
+    while p < n && is_tag_char(data[p]) {
+        p += 1u64
+    }
+    if p == start {
+        fail BeancountError.InvalidSyntax { offset: pos, line: line }
+    }
+    (Span.new(start, p), p)
+}
+
+/// Scan a metadata key `[a-z][A-Za-z0-9_-]*` starting at `pos`, followed immediately by `:`.
+/// Returns `(key_span, next_pos_after_colon)`.
+priv fn scan_meta_key_colon(data: [u8], pos: u64, line: u64) -> (Span, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    if pos >= n || !is_lower(data[pos]) {
+        fail BeancountError.InvalidMetadata { offset: pos, line: line }
+    }
+    let p: u64 = pos + 1u64
+    while p < n && (is_alnum(data[p]) || data[p] == 45u8 || data[p] == 95u8) {
+        p += 1u64
+    }
+    if p >= n || data[p] != 58u8 {
+        fail BeancountError.InvalidMetadata { offset: p, line: line }
+    }
+    (Span.new(pos, p), p + 1u64)
+}
+
+/// Check if `data[pos..]` starts with an ASCII keyword followed by space, EOL, comment, or EOF.
+priv fn starts_with_kw(data: [u8], pos: u64, kw: [u8]) -> bool {
+    let n: u64 = data.len()
+    let klen: u64 = kw.len()
+    if pos + klen > n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < klen {
+        if data[pos + i] != kw[i] {
+            return false
+        }
+        i += 1u64
+    }
+    let after: u64 = pos + klen
+    if after >= n {
+        return true
+    }
+    let b: u8 = data[after]
+    is_hspace(b) || is_eol_byte(b) || b == 59u8
+}
+
+/// Check if `data[pos..]` has prefix `kw` regardless of delimiter (to catch missing-space typos like `option"a"`).
+priv fn starts_with_prefix(data: [u8], pos: u64, kw: [u8]) -> bool {
+    let n: u64 = data.len()
+    let klen: u64 = kw.len()
+    if pos + klen > n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < klen {
+        if data[pos + i] != kw[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Check if `data[pos..]` looks like a date token `DDDD-DD-DD` or `DDDD/DD/DD` followed by a boundary.
+priv fn looks_like_date_token(data: [u8], pos: u64) -> bool {
+    let n: u64 = data.len()
+    if pos + 10u64 > n {
+        return false
+    }
+    let sep: u8 = data[pos + 4u64]
+    if (sep != 45u8 && sep != 47u8) || data[pos + 7u64] != sep {
+        return false
+    }
+    if !is_digit(data[pos]) || !is_digit(data[pos + 1u64]) || !is_digit(data[pos + 2u64]) || !is_digit(data[pos + 3u64]) {
+        return false
+    }
+    if !is_digit(data[pos + 5u64]) || !is_digit(data[pos + 6u64]) || !is_digit(data[pos + 8u64]) || !is_digit(data[pos + 9u64]) {
+        return false
+    }
+    let after: u64 = pos + 10u64
+    if after >= n {
+        return true
+    }
+    let b: u8 = data[after]
+    is_hspace(b) || is_eol_byte(b) || b == 59u8 || b == 44u8 || b == 125u8
+}
+
+/// Check if a top-level line starts with a date-like digit-dash-digit-dash-digit prefix (even malformed dates).
+priv fn looks_like_date_line_start(data: [u8], pos: u64) -> bool {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_digit(data[p]) {
+        return false
+    }
+    while p < n && is_digit(data[p]) {
+        p += 1u64
+    }
+    if p >= n || (data[p] != 45u8 && data[p] != 47u8) {
+        return false
+    }
+    let sep: u8 = data[p]
+    p += 1u64
+    if p >= n || !is_digit(data[p]) {
+        return false
+    }
+    while p < n && is_digit(data[p]) {
+        p += 1u64
+    }
+    if p >= n || data[p] != sep {
+        return false
+    }
+    p += 1u64
+    p < n && is_digit(data[p])
+}
+
+/// Parse a Beancount metadata / custom directive value starting at `pos`.
+/// Supports String, Tag, Bool (`TRUE`/`FALSE`), Date, Amount, Number/Expression, Account, Currency.
+/// Returns `(MetaValueView, next_pos, newlines_inside)`.
+pub fn parse_meta_value_at(
+    data: [u8],
+    pos: u64,
+    line: u64,
+    max_expr_depth: u64,
+) -> (MetaValueView, u64, u64) fails { BeancountError } {
+    let n: u64 = data.len()
+    if pos >= n || is_line_end_or_comment(data, pos) {
+        fail BeancountError.InvalidMetadata { offset: pos, line: line }
+    }
+    let b: u8 = data[pos]
+
+    // 1. Quoted string
+    if b == 34u8 {
+        let (sp, next_p, nl): (Span, u64, u64) = scan_quoted_string(data, pos, line)?
+        return (.StringVal { raw: sp }, next_p, nl)
+    }
+
+    // 2. Tag `#tag`
+    if b == 35u8 {
+        let (sp, next_p): (Span, u64) = scan_tag_at(data, pos, line)?
+        return (.TagVal { name: sp }, next_p, 0u64)
+    }
+
+    // 3. Boolean `TRUE` / `FALSE`
+    if starts_with_kw(data, pos, b"TRUE") {
+        return (.BoolVal { value: true }, pos + 4u64, 0u64)
+    }
+    if starts_with_kw(data, pos, b"FALSE") {
+        return (.BoolVal { value: false }, pos + 5u64, 0u64)
+    }
+
+    // 4. Date `YYYY-MM-DD` (must be tested before arithmetic expression `2026 - 01 - 15`)
+    if looks_like_date_token(data, pos) {
+        let (d, next_p): (Date, u64) = parse_date_at(data, pos, line)?
+        return (.DateVal { date: d }, next_p, 0u64)
+    }
+
+    // 5. Numeric expression or Amount (`100.00 USD` or `1.2 + 3`)
+    if is_digit(b) || b == 45u8 || b == 43u8 || b == 46u8 || b == 40u8 {
+        let (val, after_num): (Decimal, u64) = eval_expr_at(data, pos, line, max_expr_depth)?
+        // Check if followed by <space1> <currency> -> AmountVal
+        let p_ws: u64 = after_num
+        while p_ws < n && is_hspace(data[p_ws]) {
+            p_ws += 1u64
+        }
+        if p_ws > after_num && p_ws < n && (is_upper(data[p_ws]) || data[p_ws] == 47u8) {
+            // Make sure it's not an Account (no colon inside token) and not a boolean
+            match try scan_currency_at(data, p_ws, line) {
+                .Ok((cur, after_cur)) => {
+                    if after_cur >= n || is_hspace(data[after_cur]) || is_eol_byte(data[after_cur]) || data[after_cur] == 59u8 {
+                        return (.AmountVal { value: val, currency: cur }, after_cur, 0u64)
+                    }
+                },
+                .Err(_) => return (.NumberVal { value: val }, after_num, 0u64),
+            }
+        }
+        return (.NumberVal { value: val }, after_num, 0u64)
+    }
+
+    // 6. Beancount v3 `/SYM` currency
+    if b == 47u8 {
+        let (cur, next_p): (Span, u64) = scan_currency_at(data, pos, line)?
+        return (.CurrencyVal { symbol: cur }, next_p, 0u64)
+    }
+
+    // 7. Account (`Assets:...`) vs Currency (`USD`)
+    if is_upper(b) || b >= 128u8 {
+        // Peek until whitespace/EOL to see if a `:` appears (distinguishes Account from Currency)
+        let k: u64 = pos
+        let has_colon: bool = false
+        while k < n && !is_hspace(data[k]) && !is_eol_byte(data[k]) && data[k] != 59u8 {
+            if data[k] == 58u8 {
+                has_colon = true
+                break
+            }
+            k += 1u64
+        }
+        if has_colon {
+            let (acc, next_p): (Span, u64) = scan_account_at(data, pos, line)?
+            return (.AccountVal { name: acc }, next_p, 0u64)
+        }
+        let (cur, next_p): (Span, u64) = scan_currency_at(data, pos, line)?
+        return (.CurrencyVal { symbol: cur }, next_p, 0u64)
+    }
+
+    fail BeancountError.InvalidMetadata { offset: pos, line: line }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Sub-Iterators (`TagLinkIter`, `CurrencyListIter`, `CustomValueIter`)
+// ---------------------------------------------------------------------------
+
+/// A single tag or link yielded by `TagLinkIter`.
+@derive(Copy, Eq, Show)
+pub enum TagOrLinkView {
+    Tag { name: Span },
+    Link { name: Span },
+}
+
+/// Zero-allocation iterator over `#tag` and `^link` items on a transaction header.
+@derive(Copy)
+pub struct TagLinkIter {
+    priv span: Span,
+    priv pos: u64,
+    priv line: u64,
+}
+
+/// Create a `TagLinkIter` over a `tags_links: Span` from `StreamEvent.Transaction`.
+pub fn TagLinkIter.new(span: Span, line: u64) -> TagLinkIter {
+    TagLinkIter { span: span, pos: span.start, line: line }
+}
+
+/// Advance to the next `#tag` or `^link` with 0 heap allocations.
+pub fn TagLinkIter.next(mut it: TagLinkIter, data: [u8]) -> Option<TagOrLinkView> fails { BeancountError } {
+    let end: u64 = it.span.end
+    let p: u64 = it.pos
+    while p < end && is_hspace(data[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+    if data[p] == 35u8 {
+        let (sp, next_p): (Span, u64) = scan_tag_at(data, p, it.line)?
+        it.pos = next_p
+        return .Some(.Tag { name: sp })
+    }
+    if data[p] == 94u8 {
+        let (sp, next_p): (Span, u64) = scan_link_at(data, p, it.line)?
+        it.pos = next_p
+        return .Some(.Link { name: sp })
+    }
+    fail BeancountError.InvalidSyntax { offset: p, line: it.line }
+}
+
+/// Zero-allocation iterator over comma-separated currency constraints on an `Open` directive.
+@derive(Copy)
+pub struct CurrencyListIter {
+    priv span: Span,
+    priv pos: u64,
+    priv line: u64,
+    priv expect_comma: bool,
+}
+
+/// Create a `CurrencyListIter` over `currencies: Span` from `StreamEvent.Open`.
+pub fn CurrencyListIter.new(span: Span, line: u64) -> CurrencyListIter {
+    CurrencyListIter { span: span, pos: span.start, line: line, expect_comma: false }
+}
+
+/// Advance to the next currency constraint `Span` with 0 heap allocations.
+pub fn CurrencyListIter.next(mut it: CurrencyListIter, data: [u8]) -> Option<Span> fails { BeancountError } {
+    let end: u64 = it.span.end
+    let p: u64 = it.pos
+    while p < end && is_hspace(data[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+    if it.expect_comma {
+        if data[p] != 44u8 {
+            fail BeancountError.InvalidSyntax { offset: p, line: it.line }
+        }
+        p += 1u64
+        while p < end && is_hspace(data[p]) {
+            p += 1u64
+        }
+    }
+    let (cur, next_p): (Span, u64) = scan_currency_at(data, p, it.line)?
+    it.pos = next_p
+    it.expect_comma = true
+    .Some(cur)
+}
+
+/// Zero-allocation iterator over space-separated values on a `Custom` directive.
+@derive(Copy)
+pub struct CustomValueIter {
+    priv span: Span,
+    priv pos: u64,
+    priv line: u64,
+    priv max_expr_depth: u64,
+}
+
+/// Create a `CustomValueIter` over `values: Span` from `StreamEvent.Custom`.
+pub fn CustomValueIter.new(span: Span, line: u64) -> CustomValueIter {
+    CustomValueIter {
+        span: span,
+        pos: span.start,
+        line: line,
+        max_expr_depth: DEFAULT_MAX_EXPR_DEPTH,
+    }
+}
+
+/// Advance to the next `MetaValueView` inside a `Custom` directive with 0 heap allocations.
+pub fn CustomValueIter.next(mut it: CustomValueIter, data: [u8]) -> Option<MetaValueView> fails { BeancountError } {
+    let end: u64 = it.span.end
+    let p: u64 = it.pos
+    while p < end && is_hspace(data[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+    let (val, next_p, nl): (MetaValueView, u64, u64) = parse_meta_value_at(data, p, it.line, it.max_expr_depth)?
+    it.pos = next_p
+    it.line += nl
+    .Some(val)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Scanner (`BeancountStreamIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming Beancount v2/v3 parser over a borrowed `[u8]` slice.
+/// Proven `@budget(max_heap_allocs: 0)` across entire multi-thousand-directive ledgers.
+@derive(Copy)
+pub struct BeancountStreamIter {
+    priv data: [u8],
+    priv pos: u64,
+    priv line: u64,
+    priv phase: u8,
+    priv max_expr_depth: u64,
+    priv ignore_non_directive_lines: bool,
+}
+
+/// Create a streaming Beancount scanner with default strict v2/v3 options.
+pub fn BeancountStreamIter.new(data: [u8]) -> BeancountStreamIter from { data } {
+    BeancountStreamIter {
+        data: data,
+        pos: 0u64,
+        line: 1u64,
+        phase: PHASE_TOP,
+        max_expr_depth: DEFAULT_MAX_EXPR_DEPTH,
+        ignore_non_directive_lines: false,
+    }
+}
+
+/// Create a streaming Beancount scanner with custom `ParseOptions`.
+pub fn BeancountStreamIter.with_options(data: [u8], opts: ParseOptions) -> BeancountStreamIter from { data } {
+    BeancountStreamIter {
+        data: data,
+        pos: 0u64,
+        line: 1u64,
+        phase: PHASE_TOP,
+        max_expr_depth: opts.max_expr_depth,
+        ignore_non_directive_lines: opts.ignore_non_directive_lines,
+    }
+}
+
+/// Current byte offset within the input slice.
+@inline
+pub fn BeancountStreamIter.offset(it: BeancountStreamIter) -> u64 { it.pos }
+
+/// Current 1-based line number within the input slice.
+@inline
+pub fn BeancountStreamIter.line(it: BeancountStreamIter) -> u64 { it.line }
+
+/// Emit the next `StreamEvent`, or `.None` at EOF. Zero heap allocations.
+pub fn BeancountStreamIter.next(mut it: BeancountStreamIter) -> Option<StreamEvent> fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+
+    // Handle deferred posting cost `{...}` / `{{...}}` on the current posting line
+    if it.phase == PHASE_POSTING_COST {
+        return .Some(it.scan_posting_cost()?)
+    }
+
+    // Handle deferred posting price `@ ...` / `@@ ...` on the current posting line
+    if it.phase == PHASE_POSTING_PRICE {
+        return .Some(it.scan_posting_price()?)
+    }
+
+    loop {
+        if it.pos >= n {
+            it.phase = PHASE_TOP
+            return .None
+        }
+
+        // Skip blank lines and pure comment lines (in any phase)
+        let line_start: u64 = it.pos
+        let p: u64 = line_start
+        while p < n && is_hspace(data[p]) {
+            p += 1u64
+        }
+        if p >= n {
+            it.pos = n
+            it.phase = PHASE_TOP
+            return .None
+        }
+        if is_eol_byte(data[p]) || data[p] == 59u8 {
+            let (next_p, had_nl): (u64, bool) = skip_to_next_line(data, p)
+            it.pos = next_p
+            if had_nl {
+                it.line += 1u64
+            }
+            continue
+        }
+
+        let indented: bool = p > line_start
+
+        // Indented line: metadata (for any directive or posting) or posting (for Transaction)
+        if indented {
+            if it.phase == PHASE_DIR_META {
+                return .Some(it.scan_metadata_line(p, false)?)
+            }
+            if it.phase == PHASE_TXN_BODY || it.phase == PHASE_POSTING_META {
+                // Metadata key starts with lowercase ASCII letter + ... + `:`
+                if is_lower(data[p]) {
+                    let is_post: bool = it.phase == PHASE_POSTING_META
+                    return .Some(it.scan_metadata_line(p, is_post)?)
+                }
+                // Otherwise it's a Posting line!
+                return .Some(it.scan_posting_line(p)?)
+            }
+            // Indented line outside a directive body
+            if it.ignore_non_directive_lines {
+                let (next_p, had_nl): (u64, bool) = skip_to_next_line(data, p)
+                if !had_nl {
+                    fail BeancountError.InvalidSyntax { offset: p, line: it.line }
+                }
+                it.pos = next_p
+                it.line += 1u64
+                continue
+            }
+            fail BeancountError.InvalidSyntax { offset: p, line: it.line }
+        }
+
+        // Non-indented line -> always returns to TOP phase
+        it.phase = PHASE_TOP
+
+        // Org-mode section heading (`* Heading`, `** Subheading`, etc.)
+        if data[p] == 42u8 && (p + 1u64 >= n || is_hspace(data[p + 1u64]) || data[p + 1u64] == 42u8 || is_eol_byte(data[p + 1u64])) {
+            let (next_p, had_nl): (u64, bool) = skip_to_next_line(data, p)
+            it.pos = next_p
+            if had_nl {
+                it.line += 1u64
+            }
+            continue
+        }
+
+        // Dated directive (`YYYY-MM-DD ...`)
+        if looks_like_date_line_start(data, p) {
+            return .Some(it.scan_dated_directive(p)?)
+        }
+
+        // Top-level control directives: option, plugin, include, pushtag, poptag, pushmeta, popmeta
+        let first: u8 = data[p]
+        if first == 111u8 && starts_with_prefix(data, p, b"option") {
+            return .Some(it.scan_option_line(p)?)
+        }
+        if first == 105u8 && starts_with_prefix(data, p, b"include") {
+            return .Some(it.scan_include_line(p)?)
+        }
+        if first == 112u8 {
+            if starts_with_prefix(data, p, b"plugin") {
+                return .Some(it.scan_plugin_line(p)?)
+            }
+            if starts_with_prefix(data, p, b"pushtag") {
+                return .Some(it.scan_tag_stack_line(p, true)?)
+            }
+            if starts_with_prefix(data, p, b"poptag") {
+                return .Some(it.scan_tag_stack_line(p, false)?)
+            }
+            if starts_with_prefix(data, p, b"pushmeta") {
+                return .Some(it.scan_pushmeta_line(p)?)
+            }
+            if starts_with_prefix(data, p, b"popmeta") {
+                return .Some(it.scan_popmeta_line(p)?)
+            }
+        }
+
+        if it.ignore_non_directive_lines {
+            let (next_p, had_nl): (u64, bool) = skip_to_next_line(data, p)
+            if !had_nl {
+                fail BeancountError.InvalidSyntax { offset: p, line: it.line }
+            }
+            it.pos = next_p
+            it.line += 1u64
+            continue
+        }
+
+        fail BeancountError.InvalidSyntax { offset: p, line: it.line }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Individual Directive Scanners
+// ---------------------------------------------------------------------------
+
+priv fn BeancountStreamIter.scan_option_line(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = pos + 6u64
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (name_sp, after_name, nl1): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    p = after_name
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line + nl1 }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (val_sp, after_val, nl2): (Span, u64, u64) = scan_quoted_string(data, p, line + nl1)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_val, line + nl1 + nl2)?
+    it.pos = next_p
+    it.line = line + nl1 + nl2 + (if had_nl { 1u64 } else { 0u64 })
+    .OptionDir { name: name_sp, value: val_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_plugin_line(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = pos + 6u64
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (name_sp, after_name, nl1): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    p = after_name
+    let p_ws: u64 = p
+    while p_ws < n && is_hspace(data[p_ws]) {
+        p_ws += 1u64
+    }
+    let has_config: bool = false
+    let cfg_sp: Span = Span.EMPTY
+    let nl2: u64 = 0u64
+    if p_ws > p && p_ws < n && data[p_ws] == 34u8 {
+        let (csp, after_cfg, cnl): (Span, u64, u64) = scan_quoted_string(data, p_ws, line + nl1)?
+        has_config = true
+        cfg_sp = csp
+        nl2 = cnl
+        p = after_cfg
+    }
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, p, line + nl1 + nl2)?
+    it.pos = next_p
+    it.line = line + nl1 + nl2 + (if had_nl { 1u64 } else { 0u64 })
+    .Plugin { name: name_sp, has_config: has_config, config: cfg_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_include_line(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = pos + 7u64
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (path_sp, after_path, nl): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_path, line + nl)?
+    it.pos = next_p
+    it.line = line + nl + (if had_nl { 1u64 } else { 0u64 })
+    .Include { path: path_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_tag_stack_line(mut it: BeancountStreamIter, pos: u64, is_push: bool) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let kw_len: u64 = if is_push { 7u64 } else { 6u64 }
+    let p: u64 = pos + kw_len
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (tag_sp, after_tag): (Span, u64) = scan_tag_at(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_tag, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    if is_push {
+        .PushTag { tag: tag_sp, line: line }
+    } else {
+        .PopTag { tag: tag_sp, line: line }
+    }
+}
+
+priv fn BeancountStreamIter.scan_pushmeta_line(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = pos + 8u64
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (key_sp, after_colon): (Span, u64) = scan_meta_key_colon(data, p, line)?
+    if after_colon >= n || !is_hspace(data[after_colon]) {
+        fail BeancountError.InvalidMetadata { offset: after_colon, line: line }
+    }
+    let vp: u64 = after_colon
+    while vp < n && is_hspace(data[vp]) {
+        vp += 1u64
+    }
+    let (val, after_val, nl): (MetaValueView, u64, u64) = parse_meta_value_at(data, vp, line, it.max_expr_depth)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_val, line + nl)?
+    it.pos = next_p
+    it.line = line + nl + (if had_nl { 1u64 } else { 0u64 })
+    .PushMeta { key: key_sp, value: val, line: line }
+}
+
+priv fn BeancountStreamIter.scan_popmeta_line(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = pos + 7u64
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (key_sp, after_colon): (Span, u64) = scan_meta_key_colon(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_colon, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    .PopMeta { key: key_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_metadata_line(mut it: BeancountStreamIter, pos: u64, is_posting: bool) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let (key_sp, after_colon): (Span, u64) = scan_meta_key_colon(data, pos, line)?
+    if after_colon >= n || !is_hspace(data[after_colon]) {
+        fail BeancountError.InvalidMetadata { offset: after_colon, line: line }
+    }
+    let vp: u64 = after_colon
+    while vp < n && is_hspace(data[vp]) {
+        vp += 1u64
+    }
+    let (val, after_val, nl): (MetaValueView, u64, u64) = parse_meta_value_at(data, vp, line, it.max_expr_depth)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_val, line + nl)?
+    it.pos = next_p
+    it.line = line + nl + (if had_nl { 1u64 } else { 0u64 })
+    .Metadata { key: key_sp, value: val, is_posting: is_posting, line: line }
+}
+
+priv fn BeancountStreamIter.scan_dated_directive(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let (date, after_date): (Date, u64) = parse_date_at(data, pos, line)?
+    if after_date >= n || !is_hspace(data[after_date]) {
+        fail BeancountError.InvalidDirective { offset: after_date, line: line }
+    }
+    let p: u64 = after_date
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    if p >= n || is_line_end_or_comment(data, p) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+
+    let b: u8 = data[p]
+    // Transaction with keyword `txn`
+    if b == 116u8 && starts_with_kw(data, p, b"txn") {
+        return it.scan_transaction_header(date, false, 0u8, p + 3u64, line)?
+    }
+    // Transaction with single non-lowercase flag (`*`, `!`, `?`, `P`, etc.), followed by space, EOL, comment, or EOF
+    if !is_lower(b) && b != 34u8 && b >= 33u8 && b <= 126u8 {
+        let after_flag: u64 = p + 1u64
+        if after_flag >= n || is_hspace(data[after_flag]) || is_eol_byte(data[after_flag]) || data[after_flag] == 59u8 {
+            return it.scan_transaction_header(date, true, b, after_flag, line)?
+        }
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+
+    // Named directives (all lowercase)
+    if b == 111u8 && starts_with_kw(data, p, b"open") {
+        return it.scan_open_directive(date, p + 4u64, line)?
+    }
+    if b == 99u8 && starts_with_kw(data, p, b"close") {
+        return it.scan_close_directive(date, p + 5u64, line)?
+    }
+    if b == 99u8 && starts_with_kw(data, p, b"commodity") {
+        return it.scan_commodity_directive(date, p + 9u64, line)?
+    }
+    if b == 98u8 && starts_with_kw(data, p, b"balance") {
+        return it.scan_balance_directive(date, p + 7u64, line)?
+    }
+    if b == 112u8 && starts_with_kw(data, p, b"pad") {
+        return it.scan_pad_directive(date, p + 3u64, line)?
+    }
+    if b == 112u8 && starts_with_kw(data, p, b"price") {
+        return it.scan_price_directive(date, p + 5u64, line)?
+    }
+    if b == 101u8 && starts_with_kw(data, p, b"event") {
+        return it.scan_event_directive(date, p + 5u64, line)?
+    }
+    if b == 110u8 && starts_with_kw(data, p, b"note") {
+        return it.scan_note_directive(date, p + 4u64, line)?
+    }
+    if b == 100u8 && starts_with_kw(data, p, b"document") {
+        return it.scan_document_directive(date, p + 8u64, line)?
+    }
+    if b == 113u8 && starts_with_kw(data, p, b"query") {
+        return it.scan_query_directive(date, p + 5u64, line)?
+    }
+    if b == 99u8 && starts_with_kw(data, p, b"custom") {
+        return it.scan_custom_directive(date, p + 6u64, line)?
+    }
+
+    fail BeancountError.InvalidDirective { offset: p, line: line }
+}
+
+priv fn BeancountStreamIter.scan_transaction_header(
+    mut it: BeancountStreamIter,
+    date: Date,
+    has_flag: bool,
+    flag: u8,
+    after_flag: u64,
+    line: u64,
+) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = after_flag
+    let cur_line: u64 = line
+
+    let has_payee: bool = false
+    let payee: Span = Span.EMPTY
+    let has_narration: bool = false
+    let narration: Span = Span.EMPTY
+
+    let p_ws: u64 = p
+    while p_ws < n && is_hspace(data[p_ws]) {
+        p_ws += 1u64
+    }
+
+    if p_ws > p && p_ws < n && data[p_ws] == 34u8 {
+        let (s1, after_s1, nl1): (Span, u64, u64) = scan_quoted_string(data, p_ws, cur_line)?
+        cur_line += nl1
+        p = after_s1
+        let p2_ws: u64 = p
+        while p2_ws < n && is_hspace(data[p2_ws]) {
+            p2_ws += 1u64
+        }
+        if p2_ws > p && p2_ws < n && data[p2_ws] == 34u8 {
+            let (s2, after_s2, nl2): (Span, u64, u64) = scan_quoted_string(data, p2_ws, cur_line)?
+            cur_line += nl2
+            has_payee = true
+            payee = s1
+            has_narration = true
+            narration = s2
+            p = after_s2
+        } else {
+            // Check for missing-space error `"payee""narration"`
+            if p < n && data[p] == 34u8 {
+                fail BeancountError.InvalidSyntax { offset: p, line: cur_line }
+            }
+            has_narration = true
+            narration = s1
+        }
+    }
+
+    // Scan zero or more `#tag` / `^link` items up to comment / EOL
+    let tl_start: u64 = p
+    let tl_end: u64 = p
+    loop {
+        let q: u64 = p
+        while q < n && is_hspace(data[q]) {
+            q += 1u64
+        }
+        if q >= n || is_line_end_or_comment(data, q) {
+            p = q
+            break
+        }
+        if data[q] == 35u8 {
+            if tl_start == tl_end {
+                tl_start = q
+            }
+            let (_, next_p): (Span, u64) = scan_tag_at(data, q, cur_line)?
+            p = next_p
+            tl_end = next_p
+        } else if data[q] == 94u8 {
+            if tl_start == tl_end {
+                tl_start = q
+            }
+            let (_, next_p): (Span, u64) = scan_link_at(data, q, cur_line)?
+            p = next_p
+            tl_end = next_p
+        } else {
+            fail BeancountError.InvalidSyntax { offset: q, line: cur_line }
+        }
+    }
+
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, p, cur_line)?
+    it.pos = next_p
+    it.line = cur_line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_TXN_BODY
+
+    .Transaction {
+        date: date,
+        has_flag: has_flag,
+        flag: flag,
+        has_payee: has_payee,
+        payee: payee,
+        has_narration: has_narration,
+        narration: narration,
+        tags_links: Span.new(tl_start, tl_end),
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_posting_line(mut it: BeancountStreamIter, pos: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = pos
+
+    // Optional single-char non-lowercase posting flag followed by space1
+    let has_flag: bool = false
+    let flag: u8 = 0u8
+    if p + 1u64 < n && !is_lower(data[p]) && data[p] >= 33u8 && data[p] <= 126u8 && is_hspace(data[p + 1u64]) {
+        has_flag = true
+        flag = data[p]
+        p += 1u64
+        while p < n && is_hspace(data[p]) {
+            p += 1u64
+        }
+    }
+
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    p = after_acc
+
+    let p_ws: u64 = p
+    while p_ws < n && is_hspace(data[p_ws]) {
+        p_ws += 1u64
+    }
+
+    // Account-only (elided amount) posting
+    if p_ws >= n || is_line_end_or_comment(data, p_ws) {
+        let (next_p, had_nl): (u64, bool) = consume_eol(data, p_ws, line)?
+        it.pos = next_p
+        it.line = line + (if had_nl { 1u64 } else { 0u64 })
+        it.phase = PHASE_POSTING_META
+        return .Posting {
+            has_flag: has_flag,
+            flag: flag,
+            account: acc_sp,
+            has_amount: false,
+            amount: Decimal.ZERO,
+            currency: Span.EMPTY,
+            line: line,
+        }
+    }
+
+    // Must have whitespace between account and amount
+    if p_ws == p {
+        fail BeancountError.InvalidSyntax { offset: p, line: line }
+    }
+
+    let (amt_val, after_amt): (Decimal, u64) = eval_expr_at(data, p_ws, line, it.max_expr_depth)?
+    let p_cur: u64 = after_amt
+    if p_cur >= n || !is_hspace(data[p_cur]) {
+        fail BeancountError.InvalidCurrency { offset: p_cur, line: line }
+    }
+    while p_cur < n && is_hspace(data[p_cur]) {
+        p_cur += 1u64
+    }
+    let (cur_sp, after_cur): (Span, u64) = scan_currency_at(data, p_cur, line)?
+
+    // Check what follows the currency on this posting line (`{cost}`, `@ price`, or EOL)
+    let after_ws: u64 = after_cur
+    while after_ws < n && is_hspace(data[after_ws]) {
+        after_ws += 1u64
+    }
+
+    if after_ws < n && data[after_ws] == 123u8 {
+        if after_ws == after_cur {
+            fail BeancountError.InvalidCost { offset: after_ws, line: line }
+        }
+        it.pos = after_ws
+        it.phase = PHASE_POSTING_COST
+    } else if after_ws < n && data[after_ws] == 64u8 {
+        if after_ws == after_cur {
+            fail BeancountError.InvalidPrice { offset: after_ws, line: line }
+        }
+        it.pos = after_ws
+        it.phase = PHASE_POSTING_PRICE
+    } else {
+        let (next_p, had_nl): (u64, bool) = consume_eol(data, after_ws, line)?
+        it.pos = next_p
+        it.line = line + (if had_nl { 1u64 } else { 0u64 })
+        it.phase = PHASE_POSTING_META
+    }
+
+    .Posting {
+        has_flag: has_flag,
+        flag: flag,
+        account: acc_sp,
+        has_amount: true,
+        amount: amt_val,
+        currency: cur_sp,
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_posting_cost(mut it: BeancountStreamIter) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = it.pos
+
+    if p >= n || data[p] != 123u8 {
+        fail BeancountError.InvalidCost { offset: p, line: line }
+    }
+    let total_cost: bool = false
+    p += 1u64
+    if p < n && data[p] == 123u8 {
+        total_cost = true
+        p += 1u64
+    }
+
+    let has_amount: bool = false
+    let amount: Decimal = Decimal.ZERO
+    let currency: Span = Span.EMPTY
+    let has_date: bool = false
+    let date: Date = Date { year: 0u16, month: 1u8, day: 1u8 }
+    let has_label: bool = false
+    let label: Span = Span.EMPTY
+    let merge: bool = false
+
+    let item_count: u64 = 0u64
+    let expect_item: bool = false
+    let cur_line: u64 = line
+
+    loop {
+        while p < n && is_hspace(data[p]) {
+            p += 1u64
+        }
+        if p >= n {
+            fail BeancountError.InvalidCost { offset: p, line: cur_line }
+        }
+        if data[p] == 125u8 {
+            if expect_item {
+                fail BeancountError.InvalidCost { offset: p, line: cur_line }
+            }
+            p += 1u64
+            if total_cost {
+                if p >= n || data[p] != 125u8 {
+                    fail BeancountError.InvalidCost { offset: p, line: cur_line }
+                }
+                p += 1u64
+            }
+            break
+        }
+        if item_count > 0u64 && !expect_item {
+            if data[p] != 44u8 {
+                fail BeancountError.InvalidCost { offset: p, line: cur_line }
+            }
+            p += 1u64
+            expect_item = true
+            continue
+        }
+        // Reject leading comma `{, ...}`
+        if data[p] == 44u8 {
+            fail BeancountError.InvalidCost { offset: p, line: cur_line }
+        }
+
+        let b: u8 = data[p]
+        if b == 42u8 {
+            if merge {
+                fail BeancountError.InvalidCost { offset: p, line: cur_line }
+            }
+            merge = true
+            p += 1u64
+        } else if b == 34u8 {
+            if has_label {
+                fail BeancountError.InvalidCost { offset: p, line: cur_line }
+            }
+            let (lsp, after_l, nl): (Span, u64, u64) = scan_quoted_string(data, p, cur_line)?
+            has_label = true
+            label = lsp
+            cur_line += nl
+            p = after_l
+        } else if looks_like_date_token(data, p) {
+            if has_date {
+                fail BeancountError.InvalidCost { offset: p, line: cur_line }
+            }
+            let (d, after_d): (Date, u64) = parse_date_at(data, p, cur_line)?
+            has_date = true
+            date = d
+            p = after_d
+        } else {
+            if has_amount {
+                fail BeancountError.InvalidCost { offset: p, line: cur_line }
+            }
+            let (av, after_av): (Decimal, u64) = eval_expr_at(data, p, cur_line, it.max_expr_depth)?
+            if after_av >= n || !is_hspace(data[after_av]) {
+                fail BeancountError.InvalidCost { offset: after_av, line: cur_line }
+            }
+            let pc: u64 = after_av
+            while pc < n && is_hspace(data[pc]) {
+                pc += 1u64
+            }
+            let (csp, after_c): (Span, u64) = scan_currency_at(data, pc, cur_line)?
+            has_amount = true
+            amount = av
+            currency = csp
+            p = after_c
+        }
+        item_count += 1u64
+        expect_item = false
+    }
+
+    let after_ws: u64 = p
+    while after_ws < n && is_hspace(data[after_ws]) {
+        after_ws += 1u64
+    }
+    if after_ws < n && data[after_ws] == 64u8 {
+        if after_ws == p {
+            fail BeancountError.InvalidPrice { offset: after_ws, line: cur_line }
+        }
+        it.pos = after_ws
+        it.line = cur_line
+        it.phase = PHASE_POSTING_PRICE
+    } else {
+        let (next_p, had_nl): (u64, bool) = consume_eol(data, after_ws, cur_line)?
+        it.pos = next_p
+        it.line = cur_line + (if had_nl { 1u64 } else { 0u64 })
+        it.phase = PHASE_POSTING_META
+    }
+
+    .PostingCost {
+        has_amount: has_amount,
+        amount: amount,
+        currency: currency,
+        total_cost: total_cost,
+        has_date: has_date,
+        date: date,
+        has_label: has_label,
+        label: label,
+        merge: merge,
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_posting_price(mut it: BeancountStreamIter) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let line: u64 = it.line
+    let p: u64 = it.pos
+
+    if p >= n || data[p] != 64u8 {
+        fail BeancountError.InvalidPrice { offset: p, line: line }
+    }
+    let kind: PriceKind = .Unit
+    p += 1u64
+    if p < n && data[p] == 64u8 {
+        kind = .Total
+        p += 1u64
+    }
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidPrice { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (val, after_val): (Decimal, u64) = eval_expr_at(data, p, line, it.max_expr_depth)?
+    if after_val >= n || !is_hspace(data[after_val]) {
+        fail BeancountError.InvalidPrice { offset: after_val, line: line }
+    }
+    let pc: u64 = after_val
+    while pc < n && is_hspace(data[pc]) {
+        pc += 1u64
+    }
+    let (cur_sp, after_cur): (Span, u64) = scan_currency_at(data, pc, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_cur, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_POSTING_META
+
+    .PostingPrice {
+        kind: kind,
+        amount: val,
+        currency: cur_sp,
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_open_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    p = after_acc
+
+    let cur_start: u64 = p
+    let cur_end: u64 = p
+    let has_booking: bool = false
+    let booking_sp: Span = Span.EMPTY
+    let cur_line: u64 = line
+
+    let p_ws: u64 = p
+    while p_ws < n && is_hspace(data[p_ws]) {
+        p_ws += 1u64
+    }
+
+    // Optional currency constraints (when next token is not EOL/comment and not quoted booking)
+    if p_ws > p && p_ws < n && !is_line_end_or_comment(data, p_ws) && data[p_ws] != 34u8 {
+        cur_start = p_ws
+        let (_, after_c1): (Span, u64) = scan_currency_at(data, p_ws, cur_line)?
+        cur_end = after_c1
+        p = after_c1
+        loop {
+            let q: u64 = p
+            while q < n && is_hspace(data[q]) {
+                q += 1u64
+            }
+            if q < n && data[q] == 44u8 {
+                q += 1u64
+                while q < n && is_hspace(data[q]) {
+                    q += 1u64
+                }
+                let (_, after_cn): (Span, u64) = scan_currency_at(data, q, cur_line)?
+                cur_end = after_cn
+                p = after_cn
+            } else {
+                break
+            }
+        }
+        p_ws = p
+        while p_ws < n && is_hspace(data[p_ws]) {
+            p_ws += 1u64
+        }
+    }
+
+    // Optional quoted booking method (`"STRICT"`, `"FIFO"`, etc.)
+    if p_ws > p && p_ws < n && data[p_ws] == 34u8 {
+        let (bsp, after_b, nl): (Span, u64, u64) = scan_quoted_string(data, p_ws, cur_line)?
+        has_booking = true
+        booking_sp = bsp
+        cur_line += nl
+        p = after_b
+    }
+
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, p, cur_line)?
+    it.pos = next_p
+    it.line = cur_line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+
+    .Open {
+        date: date,
+        account: acc_sp,
+        currencies: Span.new(cur_start, cur_end),
+        has_booking: has_booking,
+        booking: booking_sp,
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_close_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_acc, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Close { date: date, account: acc_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_commodity_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (cur_sp, after_cur): (Span, u64) = scan_currency_at(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_cur, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Commodity { date: date, currency: cur_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_balance_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    p = after_acc
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (val, after_val): (Decimal, u64) = eval_expr_at(data, p, line, it.max_expr_depth)?
+    p = after_val
+
+    let has_tolerance: bool = false
+    let tol: Decimal = Decimal.ZERO
+    let p_ws: u64 = p
+    while p_ws < n && is_hspace(data[p_ws]) {
+        p_ws += 1u64
+    }
+    if p_ws < n && data[p_ws] == 126u8 {
+        let tp: u64 = p_ws + 1u64
+        while tp < n && is_hspace(data[tp]) {
+            tp += 1u64
+        }
+        let (tv, after_tv): (Decimal, u64) = eval_expr_at(data, tp, line, it.max_expr_depth)?
+        has_tolerance = true
+        tol = tv
+        p = after_tv
+    }
+
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidCurrency { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (cur_sp, after_cur): (Span, u64) = scan_currency_at(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_cur, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+
+    .Balance {
+        date: date,
+        account: acc_sp,
+        amount: val,
+        currency: cur_sp,
+        has_tolerance: has_tolerance,
+        tolerance: tol,
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_pad_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    p = after_acc
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (src_sp, after_src): (Span, u64) = scan_account_at(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_src, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Pad { date: date, account: acc_sp, source_account: src_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_price_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (cur_sp, after_cur): (Span, u64) = scan_currency_at(data, p, line)?
+    p = after_cur
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (val, after_val): (Decimal, u64) = eval_expr_at(data, p, line, it.max_expr_depth)?
+    p = after_val
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidCurrency { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acur_sp, after_acur): (Span, u64) = scan_currency_at(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_acur, line)?
+    it.pos = next_p
+    it.line = line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Price {
+        date: date,
+        currency: cur_sp,
+        amount: val,
+        amount_currency: acur_sp,
+        line: line,
+    }
+}
+
+priv fn BeancountStreamIter.scan_event_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (name_sp, after_name, nl1): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    p = after_name
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line + nl1 }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (val_sp, after_val, nl2): (Span, u64, u64) = scan_quoted_string(data, p, line + nl1)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_val, line + nl1 + nl2)?
+    it.pos = next_p
+    it.line = line + nl1 + nl2 + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Event { date: date, name: name_sp, value: val_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_note_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    p = after_acc
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (cmt_sp, after_cmt, nl): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_cmt, line + nl)?
+    it.pos = next_p
+    it.line = line + nl + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Note { date: date, account: acc_sp, comment: cmt_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_document_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (acc_sp, after_acc): (Span, u64) = scan_account_at(data, p, line)?
+    p = after_acc
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (path_sp, after_path, nl): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    // Optional trailing tags/links on Document directives in Beancount v2/v3
+    let q: u64 = after_path
+    let cur_line: u64 = line + nl
+    loop {
+        while q < n && is_hspace(data[q]) {
+            q += 1u64
+        }
+        if q >= n || is_line_end_or_comment(data, q) {
+            break
+        }
+        if data[q] == 35u8 {
+            let (_, np): (Span, u64) = scan_tag_at(data, q, cur_line)?
+            q = np
+        } else if data[q] == 94u8 {
+            let (_, np): (Span, u64) = scan_link_at(data, q, cur_line)?
+            q = np
+        } else {
+            break
+        }
+    }
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, q, cur_line)?
+    it.pos = next_p
+    it.line = cur_line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Document { date: date, account: acc_sp, path: path_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_query_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (name_sp, after_name, nl1): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    p = after_name
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line + nl1 }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (sql_sp, after_sql, nl2): (Span, u64, u64) = scan_quoted_string(data, p, line + nl1)?
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, after_sql, line + nl1 + nl2)?
+    it.pos = next_p
+    it.line = line + nl1 + nl2 + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Query { date: date, name: name_sp, sql: sql_sp, line: line }
+}
+
+priv fn BeancountStreamIter.scan_custom_directive(mut it: BeancountStreamIter, date: Date, pos: u64, line: u64) -> StreamEvent fails { BeancountError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let p: u64 = pos
+    if p >= n || !is_hspace(data[p]) {
+        fail BeancountError.InvalidDirective { offset: p, line: line }
+    }
+    while p < n && is_hspace(data[p]) {
+        p += 1u64
+    }
+    let (tname_sp, after_tname, nl1): (Span, u64, u64) = scan_quoted_string(data, p, line)?
+    let cur_line: u64 = line + nl1
+    p = after_tname
+
+    let val_start: u64 = p
+    let val_end: u64 = p
+    loop {
+        let q: u64 = p
+        while q < n && is_hspace(data[q]) {
+            q += 1u64
+        }
+        if q >= n || is_line_end_or_comment(data, q) {
+            p = q
+            break
+        }
+        if q == p {
+            fail BeancountError.InvalidDirective { offset: q, line: cur_line }
+        }
+        if val_start == val_end {
+            val_start = q
+        }
+        let (_, next_v, nl): (MetaValueView, u64, u64) = parse_meta_value_at(data, q, cur_line, it.max_expr_depth)?
+        cur_line += nl
+        p = next_v
+        val_end = next_v
+    }
+
+    let (next_p, had_nl): (u64, bool) = consume_eol(data, p, cur_line)?
+    it.pos = next_p
+    it.line = cur_line + (if had_nl { 1u64 } else { 0u64 })
+    it.phase = PHASE_DIR_META
+    .Custom {
+        date: date,
+        type_name: tname_sp,
+        values: Span.new(val_start, val_end),
+        line: line,
+    }
+}
